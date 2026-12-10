@@ -666,6 +666,13 @@ run_watchdog
   echo "the tick lock must be released when its holder exits" >&2
   exit 1
 }
+# The lock is owner-only so no other local user can hold it.
+chmod 644 "$tick_lock"
+run_watchdog
+if [ "$(/usr/bin/stat -f '%Lp' "$tick_lock")" != 600 ]; then
+  echo "the tick lock must be owner-only (mode 0600)" >&2
+  exit 1
+fi
 unset WATCHDOG_TEST_CURL_CALLS
 echo "watchdog tick lock ok"
 

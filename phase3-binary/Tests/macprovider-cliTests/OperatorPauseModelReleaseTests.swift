@@ -111,6 +111,29 @@ final class OperatorPauseModelReleaseTests: XCTestCase {
         XCTAssertEqual(fixture.events.names.filter { $0 == "operator_pause_model_restore_failed" }.count, 2)
     }
 
+    func testResumeIsRefusedWhileTheModelCannotBeReloaded() async throws {
+        let fixture = await Fixture(restoreFailures: 5)
+        await fixture.controller.operatorPaused()
+
+        let resumed = await fixture.controller.operatorResuming()
+        XCTAssertFalse(resumed, "routing must not reopen on an unloaded model")
+        let paused = await fixture.controller.isPausedForTest()
+        let released = await fixture.runtime.isReleasedForOperatorPause
+        XCTAssertTrue(paused)
+        XCTAssertTrue(released, "the release is kept so a later resume retries")
+
+        let retried = await fixture.controller.operatorResuming()
+        let loaded = await fixture.runtime.isLoaded
+        XCTAssertTrue(retried)
+        XCTAssertTrue(loaded)
+    }
+
+    func testResumeWithNothingReleasedSucceeds() async throws {
+        let fixture = await Fixture()
+        let resumed = await fixture.controller.operatorResuming()
+        XCTAssertTrue(resumed)
+    }
+
     func testFailedReleaseRetriesAtMostThreeTimes() async throws {
         let fixture = await Fixture(idleReleaseSeconds: 0, releaseFailures: 10)
         await fixture.controller.operatorPaused()
@@ -184,6 +207,26 @@ final class OperatorPauseModelReleaseTests: XCTestCase {
             try await Task.sleep(nanoseconds: 5_000_000)
         }
         XCTAssertEqual(calls.value, 1)
+    }
+
+    func testLocalModelInterestCoalescesReloads() async throws {
+        let status = makeStatus()
+        await status.setOperatorPauseFence(true)
+        await status.markLanguageUnloadedForCreativeHold(reason: "operator_paused_model_released")
+        let calls = Counter()
+        let gate = Gate()
+        await status.setOperatorPauseLocalReloadHandler {
+            calls.increment()
+            await gate.wait()
+        }
+        for _ in 0..<5 { await status.noteLocalModelInterest() }
+        let deadline = Date().addingTimeInterval(2)
+        while calls.value == 0, Date() < deadline {
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(calls.value, 1, "polling must not stack reloads")
+        await gate.open()
     }
 
     func testLocalModelInterestCountsAsActivityWhilePaused() async throws {
@@ -351,6 +394,20 @@ private final class Counter: @unchecked Sendable {
         lock.lock()
         count += 1
         lock.unlock()
+    }
+}
+
+private actor Gate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if isOpen { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func open() {
+        isOpen = true
+        waiters.forEach { $0.resume() }
+        waiters.removeAll()
     }
 }
 

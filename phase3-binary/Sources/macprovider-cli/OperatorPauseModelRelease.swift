@@ -71,14 +71,20 @@ actor OperatorPauseModelRelease {
     }
 
     /// Called before the pause fence is cleared, so routing reopens only on a
-    /// loaded model. A failed reload is logged and leaves the provider
-    /// unavailable; a later local request or model switch retries it.
-    func operatorResuming() async {
+    /// loaded model. False when the released model could not be reloaded:
+    /// the provider then stays paused (the caller rejects the resume) and
+    /// keeps the release so a later resume or local request retries.
+    @discardableResult
+    func operatorResuming() async -> Bool {
+        await serialized { await $0.restore(trigger: "operator_resumed") }
+        if let pinned = releasedRuntime, await pinned.isReleasedForOperatorPause {
+            return false
+        }
         paused = false
         releasePending = false
         idleTask?.cancel()
         idleTask = nil
-        await serialized { await $0.restore(trigger: "operator_resumed") }
+        return true
     }
 
     /// The pause-time local admission hook.

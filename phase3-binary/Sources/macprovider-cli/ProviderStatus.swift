@@ -2011,8 +2011,20 @@ actor ProviderStatus {
     func noteLocalModelInterest() {
         guard operatorPauseFence, !localCreativeHold else { return }
         lastActivityAt = Date()
-        guard !modelLoaded || operatorPauseReleaseFence, let reload = operatorPauseLocalReloadHandler else { return }
-        Task { await reload() }
+        guard !modelLoaded || operatorPauseReleaseFence, !operatorPauseInterestReloadRunning,
+              let reload = operatorPauseLocalReloadHandler else { return }
+        // One reload at a time, however often clients poll.
+        operatorPauseInterestReloadRunning = true
+        Task { [weak self] in
+            await reload()
+            await self?.finishOperatorPauseInterestReload()
+        }
+    }
+
+    private var operatorPauseInterestReloadRunning = false
+
+    private func finishOperatorPauseInterestReload() {
+        operatorPauseInterestReloadRunning = false
     }
 
     /// Host memory pressure as the kernel last reported it.

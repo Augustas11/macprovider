@@ -441,14 +441,6 @@ restart_gate_release() {
   RESTART_GATE_FDS=""
 }
 
-# #2772: cheap pre-check before the authoritative operator_pause_recorded
-# validation. A miss only falls through to the full tick, whose own pause
-# vetoes still apply.
-operator_pause_hint() {
-  [ -f "$LIFECYCLE_STATE_PATH" ] || return 1
-  grep -Eq '"operator_paused"[[:space:]]*:[[:space:]]*true' "$LIFECYCLE_STATE_PATH" 2>/dev/null
-}
-
 note_operator_pause() {
   paused_pid="$1"
   logged_pid="$(cat "$OPERATOR_PAUSE_LOGGED_FILE" 2>/dev/null || true)"
@@ -466,15 +458,29 @@ note_operator_pause_cleared() {
 # #2772: take the tick lock without waiting. fd 6 stays open in this shell, so
 # the flock lives exactly as long as the tick (released even on a crash).
 # Returns 0 when held, 1 when another tick holds it, 2 when it cannot be taken
-# (the tick then runs unlocked rather than lose wedge recovery).
+# (the tick then runs unlocked rather than lose wedge recovery). The lock file
+# is owner-only: in headless mode the state dir is world-traversable, and a
+# readable lock would let any local user hold it and stop the root watchdog.
 tick_lock_acquire() {
-  { exec 6>>"$TICK_LOCK_PATH"; } 2>/dev/null || return 2
+  tick_lock_umask="$(umask)"
+  umask 077
+  tick_lock_open=0
+  { exec 6>>"$TICK_LOCK_PATH"; } 2>/dev/null || tick_lock_open=1
+  umask "$tick_lock_umask"
+  [ "$tick_lock_open" -eq 0 ] || return 2
   tick_lock_status=0
   "${MACPROVIDER_PYTHON3:-python3}" - <<'PY' 2>/dev/null || tick_lock_status=$?
 import fcntl
+import os
+import stat
 import sys
 
 try:
+    info = os.fstat(6)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+        sys.exit(2)
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.fchmod(6, 0o600)
     fcntl.flock(6, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit(1)
@@ -1260,7 +1266,7 @@ run_tick() {
   rm -f "$UNLOADED_SINCE_FILE"
   # #2772: a paused provider answers /v1/health non-2xx by design and is never
   # restarted, so skip the listener, health and lease probes entirely.
-  if operator_pause_hint && operator_pause_recorded; then
+  if operator_pause_recorded; then
     rm -f "$STATUS_NO_ANSWER_FILE"
     note_operator_pause "$provider_pid"
     return 0

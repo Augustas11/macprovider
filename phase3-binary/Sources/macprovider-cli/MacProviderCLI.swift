@@ -5556,7 +5556,10 @@ struct ServeCommand: AsyncParsableCommand {
             return result
         }
         let resumeProvider: @Sendable () async -> ProviderControlCommandResult = {
-            await operatorPauseRelease?.operatorResuming()
+            if let operatorPauseRelease, !(await operatorPauseRelease.operatorResuming()) {
+                // Never reopen routing on a model that failed to reload.
+                return .rejected("model_reload_failed")
+            }
             let result = await baseResumeProvider()
             if !result.accepted, await providerStatus.operatorPauseFence {
                 // Still paused: release again rather than hold the reloaded weights.
