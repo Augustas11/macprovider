@@ -98,9 +98,11 @@ Malibu has exactly two user surfaces. Put each feature on one of them.
 - **`Malibu.app` (`MalibuAI/malibu-apple`) owns only native macOS features:**
   1. Menu bar and local Mac node / MLX daemon control: pause/resume,
      thermal and RAM fit, earnings and node status, Sparkle updates.
-  2. 1-click local Connected Apps config writing
-     (`ConnectedApps/ConnectedAppConfiguration.swift` for Pi, OpenCode,
-     Claude Code, Codex, Crush, Cursor).
+  2. 1-click local Connected Apps setup in `ConnectedApps/`: config writing
+     in `ConnectedAppConfiguration.swift` (Codex, OpenCode, Goose, Crush;
+     Cursor is configured by hand) and local API harness setup in
+     `LocalAPIHarnessCatalog.swift` (Claude Code, Codex, OpenCode, Pi,
+     Hermes, Cursor).
   3. Local offline MLX chat.
 - **Never rebuild Console buyer screens in SwiftUI.** Deep-link to
   `https://malibu.tech/console/<tab>` instead through `MalibuConsoleLink`
