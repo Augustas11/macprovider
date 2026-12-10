@@ -463,7 +463,7 @@ struct ConnectedAppsScreen: View {
                     HStack {
                         Button("Save in Keychain") { store.saveKey(buyerKey); buyerKey = "" }.disabled(buyerKey.isEmpty || store.busy)
                         Button("Forget buyer key") { store.forgetKey() }.disabled(store.busy)
-                        Link("Get a buyer key", destination: URL(string: "https://www.malibu.tech/console/")!)
+                        Link("Get a buyer key", destination: MalibuConsoleLink.keys.url)
                     }
                     Text("This is your buyer key, separate from provider earnings credentials.").font(.caption)
                     HStack {

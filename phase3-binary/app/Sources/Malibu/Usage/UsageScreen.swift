@@ -47,6 +47,7 @@ struct UsageScreen: View {
                     LocalServingDashboardView(store: localStats, agent: agent, models: models)
                 } else {
                     header
+                    consoleLinks
                     content
                 }
             }
@@ -84,6 +85,21 @@ struct UsageScreen: View {
                     .accessibilityIdentifier("malibu.usage.refresh")
             }
         }
+    }
+
+    /// 2-Surface rule: billing, keys, activity and the catalog are Console
+    /// screens; the app links to them rather than mirroring them.
+    private var consoleLinks: some View {
+        HStack(spacing: 14) {
+            Text(MalibuConsoleLink.openInConsole)
+                .foregroundStyle(.secondary)
+            ForEach(MalibuConsoleLink.allCases) { link in
+                Link(link.title, destination: link.url)
+                    .accessibilityIdentifier("malibu.usage.console.\(link.rawValue)")
+            }
+        }
+        .font(.caption)
+        .accessibilityIdentifier("malibu.usage.console-links")
     }
 
     @ViewBuilder

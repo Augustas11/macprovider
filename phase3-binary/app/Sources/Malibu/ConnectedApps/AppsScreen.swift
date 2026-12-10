@@ -410,7 +410,7 @@ struct AppsScreen: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(buyerKeyDraft.isEmpty || connectedStore.busy)
-                    Link("Get a buyer key", destination: URL(string: "https://www.malibu.tech/console/")!)
+                    Link("Get a buyer key", destination: MalibuConsoleLink.keys.url)
                         .font(.callout)
                 }
                 Text(ConnectedAppConfiguration.keyExposure)
