@@ -65,11 +65,25 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(sleeps, [10, 25])
 
     def test_client_error_is_not_retried(self):
-        post = FakePost((401, {}), ok(GOOD))
+        post = FakePost((401, {}), ok(GOOD))  # auth errors are never retried
         with self.assertRaises(pr.ReviewError) as ctx:
             run(post)
         self.assertNotIsInstance(ctx.exception, pr.TransientError)
         self.assertEqual(len(post.calls), 1)
+
+    def test_response_format_rejection_retries_without_it(self):
+        post = FakePost((400, {}), ok(GOOD))
+        (review, _), sleeps = run(post)
+        self.assertEqual(review["verdict"], "ready")
+        self.assertEqual(sleeps, [])
+        self.assertIn("response_format", post.calls[0]["payload"])
+        self.assertNotIn("response_format", post.calls[1]["payload"])
+
+    def test_at_most_three_http_calls(self):
+        post = FakePost(ok("nope"), ok("still nope"), ok("no"), ok(GOOD))
+        with self.assertRaises(pr.ReviewError):
+            run(post)
+        self.assertEqual(len(post.calls), 3)
 
     def test_malformed_json_retries_with_repair_prompt(self):
         post = FakePost(ok("Sure! Here is my review."), ok(GOOD))

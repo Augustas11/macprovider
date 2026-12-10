@@ -307,18 +307,27 @@ def call_model(messages: list[dict], models: list[str], api_key: str, *, url: st
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
                "User-Agent": "pr-reviewer/1"}
     convo = list(messages)
+    json_mode = True  # dropped once if the endpoint rejects response_format
     last_error = "no attempt made"
     for attempt in range(1, MAX_ATTEMPTS + 1):
         model = model_for_attempt(models, attempt)
         started = clock()
         status = "-"
         try:
-            payload = {"model": model, "messages": convo, "temperature": 0, "max_tokens": MAX_TOKENS,
-                       "response_format": {"type": "json_object"}}
+            payload = {"model": model, "messages": convo, "temperature": 0, "max_tokens": MAX_TOKENS}
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
             code, body = post(url, payload, headers, ATTEMPT_TIMEOUT)
             status = str(code)
             if code == 429 or code >= 500:
                 raise TransientError(f"HTTP {code}")
+            if code in (400, 422) and json_mode and attempt < MAX_ATTEMPTS:
+                # Some models reject response_format; the prompt already demands JSON, so retry without it.
+                json_mode = False
+                last_error = f"HTTP {code} with response_format"
+                log(f"attempt={attempt} model={model} status={status} elapsed={clock() - started:.1f}s "
+                    "retrying without response_format")
+                continue
             if code != 200:
                 raise ReviewError(f"model request failed with HTTP {code}")
             choice = (body.get("choices") or [{}])[0]
