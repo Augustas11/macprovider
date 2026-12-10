@@ -77,8 +77,8 @@ promotion. State that rather than banking partial rows.
 
 | Fact | Value | Source |
 | --- | --- | --- |
-| Host | Mac Studio M3 Ultra 256 GB | `ssh macstudio` |
-| Installed binary | `/Users/a1/macprovider/macprovider-cli` sha256 `b0bb4034…` | matches signed v1.8.176 of record |
+| Host | Mac Studio M3 Ultra 256 GB | `ssh <server-host>` |
+| Installed binary | `<home-dir>/macprovider/macprovider-cli` sha256 `b0bb4034…` | matches signed v1.8.176 of record |
 | `mlx.metallib` | present, 3814108 bytes, same directory | Package identity gate |
 | launchd | `live.malibu.provider` pid 24373 + watchdog | `launchctl list` |
 | Model | `qwen3-coder-30b-a3b-instruct`, artifact sha `10adb5da…` | provider config |

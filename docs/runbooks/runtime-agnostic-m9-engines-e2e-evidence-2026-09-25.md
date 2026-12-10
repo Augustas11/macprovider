@@ -7,7 +7,7 @@ Every lab binary (coordinator, coordinator-cli, gateway, labtool, lab CLI,
 lab native CLI) was built on the Mac Studio from one export of that HEAD
 (`scripts/lab/1690-m6/rig.sh build`).
 **Host:** Mac Studio (M3 Ultra, 256 GB), isolated 127.0.0.1:191xx, lab dir
-`/Users/a1/lab-1690-m6/m9`. The live provider on :8080 was never addressed;
+`<home-dir>/lab-1690-m6/m9`. The live provider on :8080 was never addressed;
 the lab signals only processes pidguard recorded, and LM Studio only through
 its own `lms` CLI with `HOME` set to the lab install.
 **Model:** Qwen2.5-0.5B-Instruct: MLX 4-bit for native, `mlx_lm.server` and
@@ -22,7 +22,7 @@ Ollama `qwen2.5:0.5b`.
 | llama.cpp | `llama-server` b11149 | release build | A |
 | `mlx_lm.server` | mlx-lm 0.31.3 | lab venv | M |
 | Ollama | 0.34.4 | release binary, lab `OLLAMA_MODELS` | O |
-| LM Studio | headless `llmster` 0.0.25-1, engine `llama.cpp-mac-arm64-apple-metal-advsimd@2.45.0` | `lmstudio.ai/install.sh` with `HOME=/Users/a1/lab-1690-m9/lmshome` (no launchd item, no PATH change) | L |
+| LM Studio | headless `llmster` 0.0.25-1, engine `llama.cpp-mac-arm64-apple-metal-advsimd@2.45.0` | `lmstudio.ai/install.sh` with `HOME=<home-dir>/lab-1690-m9/lmshome` (no launchd item, no PATH change) | L |
 | oMLX | 0.7.0rc1 (`jundot/omlx@3f2d07e`, mlx 0.32.2) | `pip install -e` from source into a lab venv; `setproctitle` removed so pidguard can verify the process | X |
 
 Both new engines installed and served on the Studio, so both have lab
@@ -226,13 +226,13 @@ After every run no lab process and no 191xx listener remained.
 ## Reproduce
 
 ```bash
-WT=/Users/a1/macprovider-m1-catalog
-LAB=/Users/a1/lab-1690-m6/m9 $WT/scripts/lab/1690-e2e/setup.sh    # links the lab llmster home and oMLX venv
-( export LAB=/Users/a1/lab-1690-m6/m9; . $WT/scripts/lab/1690-e2e/env.sh
+WT=$HOME/macprovider-m1-catalog
+LAB=$HOME/lab-1690-m6/m9 $WT/scripts/lab/1690-e2e/setup.sh    # links the lab llmster home and oMLX venv
+( export LAB=$HOME/lab-1690-m6/m9; . $WT/scripts/lab/1690-e2e/env.sh
   $WT/scripts/lab/1690-m6/rig.sh model && $WT/scripts/lab/1690-m6/rig.sh build && $WT/scripts/lab/1690-m6/rig.sh build-native )
-LAB=/Users/a1/lab-1690-m6/m9 E2E_STEPS=engines $WT/scripts/lab/1690-e2e/full_run.sh R1
-LAB=/Users/a1/lab-1690-m6/m9 E2E_STEPS=engines $WT/scripts/lab/1690-e2e/full_run.sh R2
-python3 $WT/scripts/lab/1690-e2e/summarize.py --prefix R1 --lab /Users/a1/lab-1690-m6/m9
+LAB=$HOME/lab-1690-m6/m9 E2E_STEPS=engines $WT/scripts/lab/1690-e2e/full_run.sh R1
+LAB=$HOME/lab-1690-m6/m9 E2E_STEPS=engines $WT/scripts/lab/1690-e2e/full_run.sh R2
+python3 $WT/scripts/lab/1690-e2e/summarize.py --prefix R1 --lab $HOME/lab-1690-m6/m9
 ```
 
 LM Studio install (once): `HOME=<lab>/lmshome LMS_NO_MODIFY_PATH=1 sh install.sh`
