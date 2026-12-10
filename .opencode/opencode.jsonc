@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "malibu": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Malibu",
+      "options": {
+        "baseURL": "https://api.malibu.tech/v1",
+        "apiKey": "{env:MALIBU_API_KEY}"
+      },
+      "models": {
+        "z-ai/glm-5.3": {
+          "name": "GLM 5.3"
+        },
+        "deepseek/deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash"
+        },
+        "anthropic/claude-sonnet-5.5": {
+          "name": "Claude Sonnet 5.5"
+        }
+      }
+    }
+  },
+  "permission": {
+    "mark-pr-ready": "deny"
+  }
+}
