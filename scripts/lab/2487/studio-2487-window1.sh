@@ -23,7 +23,8 @@ LOG=$SCR/studio-2487-window1-$RUN_ID.log
 LOCKSH=$POC/scratchpad/studio-lock.sh
 OWNER=t2487-window1
 STALL_MIN=20
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$STUDIO_SSH")
 JOB=scripts/lab/2487/job-omlx-dspark-baseline.sh
 mkdir -p "$SCR" "$RES"; : > "$LOG"
 say() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
@@ -40,12 +41,13 @@ if [ "$DRY" = 1 ]; then
   exit 0
 fi
 
+[ -n "$STUDIO_SSH" ] || { blocker "STUDIO_SSH is unset; set it to the lab Studio ssh host"; exit 2; }
 pre=$("${SSH[@]}" 'u=$(id -u)
   lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1 && echo LISTEN_8080
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
   launchctl list | grep -q com.flop && echo FLOP_AGENT
-  echo done') || { blocker "ssh macstudio failed"; exit 2; }
+  echo done') || { blocker "ssh $STUDIO_SSH failed"; exit 2; }
 [ "$pre" = done ] || { blocker "refusing to start, the Studio is not paused: $(echo "$pre" | grep -v '^done$' | tr '\n' ' ')"; exit 3; }
 say "preflight ok: Studio paused"
 
@@ -57,8 +59,8 @@ finish() {
     "${SSH[@]}" "kill -TERM -- -$PID 2>/dev/null; sleep 10; kill -KILL -- -$PID 2>/dev/null; lsof -t -nP -iTCP:18600 -sTCP:LISTEN | xargs kill 2>/dev/null; true"
   fi
   mkdir -p "$RES/$RUN_ID"
-  rsync -a "macstudio:lab-2487/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
-  rsync -a "macstudio:lab-2487/logs/job-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
+  rsync -a "$STUDIO_SSH:lab-2487/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
+  rsync -a "$STUDIO_SSH:lab-2487/logs/job-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
   STUDIO_LANE=gpu bash "$LOCKSH" release "$OWNER" >> "$LOG" 2>&1; say "LOCK_RELEASED $OWNER"
   local jl=$RES/$RUN_ID/job-$RUN_ID.log
   if grep -q JOB_PASS "$jl" 2>/dev/null; then
@@ -70,8 +72,8 @@ finish() {
 trap finish EXIT
 
 "${SSH[@]}" 'mkdir -p lab-2487/job lab-2487/logs' || { blocker "remote mkdir failed"; exit 5; }
-scp -q "$REPO/$JOB" macstudio:lab-2487/job/job.sh || { blocker "scp job failed"; exit 5; }
-scp -q "$REPO/scripts/lab/2487/memguard.sh" macstudio:lab-2487/job/memguard.sh || { blocker "scp memguard failed"; exit 5; }
+scp -q "$REPO/$JOB" "$STUDIO_SSH":lab-2487/job/job.sh || { blocker "scp job failed"; exit 5; }
+scp -q "$REPO/scripts/lab/2487/memguard.sh" "$STUDIO_SSH":lab-2487/job/memguard.sh || { blocker "scp memguard failed"; exit 5; }
 PID=$("${SSH[@]}" "cd lab-2487 && RUN_ID=$RUN_ID$ENVS nohup /usr/bin/perl -e 'setpgrp(0,0); exec @ARGV' bash job/job.sh > logs/job-$RUN_ID.log 2>&1 < /dev/null & jp=\$!; nohup bash job/memguard.sh \$jp 10 logs/memguard-$RUN_ID.log > /dev/null 2>&1 < /dev/null & echo \$jp") \
   || { blocker "remote start failed"; exit 5; }
 say "JOB_STARTED pid=$PID log=~/lab-2487/logs/job-$RUN_ID.log"

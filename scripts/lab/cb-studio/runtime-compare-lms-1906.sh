@@ -3,7 +3,7 @@
 # as runtime-compare-1906.sh. Run under bench.sh: bench.sh <this> <out-dir>
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906; OUT=$1; PORT=18096; L=$HOME/.lmstudio/bin/lms; ID=qwen36-lab
+LAB=$HOME/lab-1906; OUT=$1; PORT=18096; L=$HOME/.lmstudio/bin/lms; ID=qwen36-lab
 mkdir -p "$OUT"
 trap '$L unload $ID >/dev/null 2>&1; $L server stop >/dev/null 2>&1' EXIT
 $L server start -p $PORT > "$OUT/serve-lmstudio.log" 2>&1

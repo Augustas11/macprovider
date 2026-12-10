@@ -3,7 +3,7 @@
 # identity only; never by name, so the live provider is never signalled).
 #   serve.sh start [binary]   serve.sh stop
 set -euo pipefail
-LAB="${LAB:-/Users/a1/lab-1690-m6}"
+LAB="${LAB:-$HOME/lab-1690-m6}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PIDF="$LAB/run/serve.pid"
 # shellcheck source=pidguard.sh

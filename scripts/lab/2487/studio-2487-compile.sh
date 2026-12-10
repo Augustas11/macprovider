@@ -31,7 +31,8 @@ LOG=$SCR/studio-2487-compile-$RUN_ID.log
 LOCKSH=$POC/scratchpad/studio-lock.sh
 OWNER=t2487-compile
 STALL_MIN=20
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$STUDIO_SSH")
 JOB=scripts/lab/2487/job-fork-compile.sh
 [ "$BENCH" = 1 ] && JOB=scripts/lab/2487/job-fork-dspark-bench.sh
 ENVS=""; for n in PROMPT_COUNT TOKENS BLOCK PREFILL_STEP; do [ -n "${!n:-}" ] && ENVS="$ENVS $n=$(printf %q "${!n}")"; done
@@ -54,13 +55,14 @@ if [ "$DRY" = 1 ]; then
   RC=0; say "DRY ok"; exit 0
 fi
 
+[ -n "$STUDIO_SSH" ] || { blocker "STUDIO_SSH is unset; set it to the lab Studio ssh host"; final; exit 2; }
 pre=$("${SSH[@]}" 'u=$(id -u)
   lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1 && echo LISTEN_8080
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
   launchctl list | grep -q com.flop && echo FLOP_AGENT
   echo "FREE_GB $(df -g ~ | awk "NR==2{print \$4}")"
-  echo done') || { blocker "ssh macstudio failed"; final; exit 2; }
+  echo done') || { blocker "ssh $STUDIO_SSH failed"; final; exit 2; }
 busy=$(echo "$pre" | grep -vE '^(done|FREE_GB .*)$')
 [ -z "$busy" ] || { blocker "refusing to start, the Studio is not paused: $(echo "$busy" | tr '\n' ' ')"; final; exit 3; }
 free_gb=$(echo "$pre" | awk '/^FREE_GB/{print $2}')
@@ -75,9 +77,9 @@ finish() {
     "${SSH[@]}" "kill -TERM -- -$PID 2>/dev/null; sleep 10; kill -KILL -- -$PID 2>/dev/null; true"
   fi
   mkdir -p "$RES/compile-$RUN_ID"
-  rsync -a "macstudio:lab-2487/results/compile-$RUN_ID/" "$RES/compile-$RUN_ID/" \
+  rsync -a "$STUDIO_SSH:lab-2487/results/compile-$RUN_ID/" "$RES/compile-$RUN_ID/" \
     --exclude metallib >> "$LOG" 2>&1 || blocker "results pull failed"
-  rsync -a "macstudio:lab-2487/logs/compile-$RUN_ID.log" "$RES/compile-$RUN_ID/" >> "$LOG" 2>&1
+  rsync -a "$STUDIO_SSH:lab-2487/logs/compile-$RUN_ID.log" "$RES/compile-$RUN_ID/" >> "$LOG" 2>&1
   STUDIO_LANE=gpu bash "$LOCKSH" release "$OWNER" >> "$LOG" 2>&1; say "LOCK_RELEASED $OWNER"
   local jl=$RES/compile-$RUN_ID/compile-$RUN_ID.log
   line=$(grep -h '^.* T2487_COMPILE rc=' "$jl" 2>/dev/null | tail -1)
@@ -94,9 +96,9 @@ finish() {
 trap finish EXIT
 
 "${SSH[@]}" 'mkdir -p lab-2487/job lab-2487/logs' || { blocker "remote mkdir failed"; exit 5; }
-scp -q "$REPO/$JOB" "macstudio:lab-2487/job/$(basename "$JOB")" || { blocker "scp job failed"; exit 5; }
-scp -q "$REPO/scripts/lab/2487/memguard.sh" macstudio:lab-2487/job/memguard.sh || { blocker "scp memguard failed"; exit 5; }
-scp -q "$REPO/$METAL" macstudio:lab-2487/job/build-mlx-metallib.sh || { blocker "scp metallib script failed"; exit 5; }
+scp -q "$REPO/$JOB" "$STUDIO_SSH:lab-2487/job/$(basename "$JOB")" || { blocker "scp job failed"; exit 5; }
+scp -q "$REPO/scripts/lab/2487/memguard.sh" "$STUDIO_SSH":lab-2487/job/memguard.sh || { blocker "scp memguard failed"; exit 5; }
+scp -q "$REPO/$METAL" "$STUDIO_SSH":lab-2487/job/build-mlx-metallib.sh || { blocker "scp metallib script failed"; exit 5; }
 GUARD=""
 [ "$BENCH" = 1 ] && GUARD="nohup bash job/memguard.sh \$jp 10 logs/memguard-$RUN_ID.log > /dev/null 2>&1 < /dev/null &"
 PID=$("${SSH[@]}" "cd lab-2487 && RUN_ID=$RUN_ID FORK_REF=$FORK_REF FILTER='$FILTER'$ENVS nohup /usr/bin/perl -e 'setpgrp(0,0); exec @ARGV' bash job/$(basename "$JOB") > logs/compile-$RUN_ID.log 2>&1 < /dev/null & jp=\$!; $GUARD echo \$jp") \

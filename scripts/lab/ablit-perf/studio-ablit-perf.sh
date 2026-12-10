@@ -154,7 +154,8 @@ RES=$SCR/results
 LOCKSH=$POC/scratchpad/studio-lock.sh
 OWNER=ablit-perf
 STALL_MIN=30
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 "$STUDIO_SSH")
 JOB_SCRIPT=${JOB_SCRIPT:-job.sh}
 case "$JOB_SCRIPT" in job.sh|job-dsv4-abliterated.sh|job-qwen4-parity.sh|job-qwen4-cb.sh|job-qwen4-listing.sh|job-qwen4-exactness.sh|job-glm-prefill-profile.sh|job-glm-prefill-step-gate.sh|job-qwen-mtp-cap.sh|job-glm-gather-qmm-bitwise.sh|job-glm-wide-prefill.sh) ;; *) echo "BLOCKER: JOB_SCRIPT must be job.sh, job-dsv4-abliterated.sh, job-qwen4-parity.sh, job-qwen4-cb.sh, job-qwen4-listing.sh, job-qwen4-exactness.sh, job-glm-prefill-profile.sh, job-glm-prefill-step-gate.sh, job-qwen-mtp-cap.sh, job-glm-gather-qmm-bitwise.sh or job-glm-wide-prefill.sh" >&2; exit 2 ;; esac
 mkdir -p "$SCR" "$RES"
@@ -197,11 +198,12 @@ if [ "$JOB_SCRIPT" = job-glm-wide-prefill.sh ]; then
   MAIN_BASE=$(git -C "$REPO" merge-base HEAD origin/main 2>/dev/null) || { blocker "no merge-base of HEAD and origin/main in $REPO"; exit 2; }
 fi
 
+[ -n "$STUDIO_SSH" ] || { blocker "STUDIO_SSH is unset; set it to the lab Studio ssh host"; exit 2; }
 pre=$("${SSH[@]}" 'u=$(id -u)
   if lsof -nP -iTCP:8080 -sTCP:LISTEN -t >/dev/null 2>&1; then echo LISTEN_8080; fi
   launchctl print gui/$u/live.malibu.provider >/dev/null 2>&1 && echo LIVE_LOADED
   pgrep -f "[m]acprovider-cli serve" >/dev/null 2>&1 && echo SERVE_RUNNING
-  echo done') || { blocker "ssh macstudio failed"; exit 2; }
+  echo done') || { blocker "ssh $STUDIO_SSH failed"; exit 2; }
 case "$pre" in
   done) say "preflight ok: :8080 free, live.malibu.provider absent, no serve process" ;;
   *) blocker "refusing to start, the Studio is not paused: $(echo "$pre" | grep -v '^done$' | tr '\n' ' ')"; exit 3 ;;
@@ -216,20 +218,20 @@ done < <(compgen -e | grep -E "^(MODELS|OUTPUTS|CONTEXTS|TRIALS|BASE_TRIALS|TURN
 say "ABLIT_START run=$RUN_ID job=$JOB_SCRIPT commit=$COMMIT${FORK_HEAD:+ fork_head=$FORK_HEAD}${MAIN_BASE:+ main_base=$MAIN_BASE} env:${ENVS:- (defaults)}"
 
 "${SSH[@]}" 'mkdir -p ~/lab-ablit-perf/job/minimax ~/lab-ablit-perf/job/dsv4 ~/lab-ablit-perf/job/cb-studio ~/lab-ablit-perf/job/catalog ~/lab-ablit-perf/job/mtp ~/lab-ablit-perf/job/bux ~/lab-ablit-perf/job/pins ~/lab-ablit-perf/src ~/lab-ablit-perf/logs ~/lab-ablit-perf/results' \
-  && rsync -a "$REPO/scripts/read_swiftpm_pins.py" macstudio:lab-ablit-perf/job/pins/ >> "$LOG" 2>&1 \
+  && rsync -a "$REPO/scripts/read_swiftpm_pins.py" "$STUDIO_SSH":lab-ablit-perf/job/pins/ >> "$LOG" 2>&1 \
   || { blocker "mkdir failed"; exit 2; }
-rsync -a --delete "$REPO/scripts/lab/parity-grid/" macstudio:lab-ablit-perf/job/parity-grid/ >> "$LOG" 2>&1 \
-  && rsync -a --delete "$REPO/scripts/lab/ablit-perf/" macstudio:lab-ablit-perf/job/ablit-perf/ >> "$LOG" 2>&1 \
-  && rsync -a --delete "$REPO/scripts/lab/dsv4/" macstudio:lab-ablit-perf/job/dsv4/ >> "$LOG" 2>&1 \
-  && rsync -a "$REPO/scripts/lab/cb-studio/glm53_oracle_json.py" macstudio:lab-ablit-perf/job/cb-studio/ >> "$LOG" 2>&1 \
+rsync -a --delete "$REPO/scripts/lab/parity-grid/" "$STUDIO_SSH":lab-ablit-perf/job/parity-grid/ >> "$LOG" 2>&1 \
+  && rsync -a --delete "$REPO/scripts/lab/ablit-perf/" "$STUDIO_SSH":lab-ablit-perf/job/ablit-perf/ >> "$LOG" 2>&1 \
+  && rsync -a --delete "$REPO/scripts/lab/dsv4/" "$STUDIO_SSH":lab-ablit-perf/job/dsv4/ >> "$LOG" 2>&1 \
+  && rsync -a "$REPO/scripts/lab/cb-studio/glm53_oracle_json.py" "$STUDIO_SSH":lab-ablit-perf/job/cb-studio/ >> "$LOG" 2>&1 \
   && rsync -a "$REPO/scripts/lab/minimax/minimax_ablate.py" "$REPO/scripts/lab/minimax/publish_abliterated.py" \
-       macstudio:lab-ablit-perf/job/minimax/ >> "$LOG" 2>&1 \
+       "$STUDIO_SSH":lab-ablit-perf/job/minimax/ >> "$LOG" 2>&1 \
   && rsync -a "$REPO/phase3-binary/catalog/autotune/continuous-batching-policy.json" \
-       "$REPO/phase3-binary/catalog/autotune/autotune-candidates.json" macstudio:lab-ablit-perf/job/catalog/ >> "$LOG" 2>&1 \
+       "$REPO/phase3-binary/catalog/autotune/autotune-candidates.json" "$STUDIO_SSH":lab-ablit-perf/job/catalog/ >> "$LOG" 2>&1 \
   && rsync -a "$REPO/scripts/native_mtp_r015_analyze.py" "$REPO/scripts/lab/cb-studio/glm53-2198/r015-p32k-window.json" \
-       macstudio:lab-ablit-perf/job/mtp/ >> "$LOG" 2>&1 \
-  && rsync -a "$REPO/scripts/buyer_ux_conformance.py" macstudio:lab-ablit-perf/job/bux/ >> "$LOG" 2>&1 \
-  && rsync -a --delete --exclude '.build*' --exclude '.swiftpm' "$REPO/phase3-binary/" macstudio:lab-ablit-perf/src/phase3-binary/ >> "$LOG" 2>&1 \
+       "$STUDIO_SSH":lab-ablit-perf/job/mtp/ >> "$LOG" 2>&1 \
+  && rsync -a "$REPO/scripts/buyer_ux_conformance.py" "$STUDIO_SSH":lab-ablit-perf/job/bux/ >> "$LOG" 2>&1 \
+  && rsync -a --delete --exclude '.build*' --exclude '.swiftpm' "$REPO/phase3-binary/" "$STUDIO_SSH":lab-ablit-perf/src/phase3-binary/ >> "$LOG" 2>&1 \
   || { blocker "copy to the Studio failed"; exit 2; }
 if [ -n "${REFERENCE_ONLY:-}" ]; then
   [ "$JOB_SCRIPT" = job.sh ] || { blocker "REFERENCE_ONLY needs JOB_SCRIPT=job.sh"; exit 2; }
@@ -238,14 +240,14 @@ if [ -n "${REFERENCE_ONLY:-}" ]; then
   rsync -a --ignore-existing --prune-empty-dirs --include='*/' --include='provider.jsonl' --include='grid.json' \
       --include='status.json' --include='identity.sha256' --include='vs-main.json' --include='vs-main.md' \
       --include="job-$REFERENCE_ONLY.log" --exclude='*' \
-      "$RES/$REFERENCE_ONLY/" "macstudio:lab-ablit-perf/results/$REFERENCE_ONLY/" >> "$LOG" 2>&1 \
+      "$RES/$REFERENCE_ONLY/" "$STUDIO_SSH:lab-ablit-perf/results/$REFERENCE_ONLY/" >> "$LOG" 2>&1 \
     || { blocker "push of the provider run $REFERENCE_ONLY to the Studio failed"; exit 2; }
 fi
 if [ -n "${REUSE_REFERENCE:-}" ]; then
   [ -d "$RES/$REUSE_REFERENCE" ] || { blocker "no local results at $RES/$REUSE_REFERENCE"; exit 2; }
   # Only the reference rows; files the Studio still has are never overwritten.
   rsync -a --ignore-existing --prune-empty-dirs --include='*/' --include='reference.jsonl' --exclude='*' \
-      "$RES/$REUSE_REFERENCE/" "macstudio:lab-ablit-perf/results/$REUSE_REFERENCE/" >> "$LOG" 2>&1 \
+      "$RES/$REUSE_REFERENCE/" "$STUDIO_SSH:lab-ablit-perf/results/$REUSE_REFERENCE/" >> "$LOG" 2>&1 \
     || { blocker "push of the reference rows of $REUSE_REFERENCE to the Studio failed"; exit 2; }
 fi
 if [ -n "${SEED_SELF_CHECK_RUN:-}" ]; then
@@ -253,17 +255,17 @@ if [ -n "${SEED_SELF_CHECK_RUN:-}" ]; then
   # Only the stored verdicts of the main passes; files the Studio still has are never overwritten.
   rsync -a --ignore-existing --prune-empty-dirs --include='*/' --include='main/serve/cb-self-check.json' \
       --include='main-a/serve/cb-self-check.json' --exclude='*' \
-      "$RES/$SEED_SELF_CHECK_RUN/" "macstudio:lab-ablit-perf/results/$SEED_SELF_CHECK_RUN/" >> "$LOG" 2>&1 \
+      "$RES/$SEED_SELF_CHECK_RUN/" "$STUDIO_SSH:lab-ablit-perf/results/$SEED_SELF_CHECK_RUN/" >> "$LOG" 2>&1 \
     || { blocker "push of the self-check verdict of $SEED_SELF_CHECK_RUN to the Studio failed"; exit 2; }
 fi
 if [ -n "$FORK_HEAD" ]; then
-  rsync -a --delete --exclude '.build*' --exclude '.swiftpm' --exclude '.git' "$FORK_DIR/" macstudio:lab-ablit-perf/mlx-swift-lm-2409/ >> "$LOG" 2>&1 \
+  rsync -a --delete --exclude '.build*' --exclude '.swiftpm' --exclude '.git' "$FORK_DIR/" "$STUDIO_SSH":lab-ablit-perf/mlx-swift-lm-2409/ >> "$LOG" 2>&1 \
     || { blocker "fork copy to the Studio failed"; exit 2; }
 fi
 if [ -n "$MAIN_BASE" ]; then
   MAIN_TMP=$(mktemp -d "$SCR/main-src.XXXXXX")
   git -C "$REPO" archive "$MAIN_BASE" phase3-binary | tar -x -C "$MAIN_TMP" \
-    && rsync -a --delete --exclude '.build*' --exclude '.swiftpm' "$MAIN_TMP/phase3-binary/" macstudio:lab-ablit-perf/src-main/phase3-binary/ >> "$LOG" 2>&1
+    && rsync -a --delete --exclude '.build*' --exclude '.swiftpm' "$MAIN_TMP/phase3-binary/" "$STUDIO_SSH":lab-ablit-perf/src-main/phase3-binary/ >> "$LOG" 2>&1
   rc=$?
   rm -rf "$MAIN_TMP"
   [ "$rc" = 0 ] || { blocker "main tree copy to the Studio failed"; exit 2; }
@@ -277,8 +279,8 @@ finish() {
     "${SSH[@]}" "kill -TERM -- -$PID 2>/dev/null; sleep 15; kill -KILL -- -$PID 2>/dev/null"
   fi
   mkdir -p "$RES/$RUN_ID"
-  rsync -a "macstudio:lab-ablit-perf/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
-  rsync -a "macstudio:lab-ablit-perf/logs/job-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
+  rsync -a "$STUDIO_SSH:lab-ablit-perf/results/$RUN_ID/" "$RES/$RUN_ID/" >> "$LOG" 2>&1 || blocker "results pull failed"
+  rsync -a "$STUDIO_SSH:lab-ablit-perf/logs/job-$RUN_ID.log" "$RES/$RUN_ID/" >> "$LOG" 2>&1
   [ "$HAVE_GPU" = 1 ] && STUDIO_LANE=gpu bash "$LOCKSH" release "$OWNER" >> "$LOG" 2>&1
   say "LOCKS_RELEASED $(bash "$LOCKSH" status 2>&1 | tr '\n' ' ')"
   for f in "$RES/$RUN_ID"/*/baseline.md; do [ -f "$f" ] && say "BASELINE $f"; done

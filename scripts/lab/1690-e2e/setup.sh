@@ -7,11 +7,11 @@
 # touches ~/.config/macprovider or the live provider.
 set -euo pipefail
 LAB="${LAB:?set LAB}"
-SRC_LAB="${SRC_LAB:-/Users/a1/lab-1690-m6/m8}"
+SRC_LAB="${SRC_LAB:-$HOME/lab-1690-m6/m8}"
 REV=a5339a4131f135d0fdc6a5c8b5bbed2753bbe0f3
 GGUF=qwen2.5-0.5b-instruct-q4_k_m.gguf
 SNAP=Qwen2.5-0.5B-Instruct-4bit
-case "$LAB" in /Users/a1/lab-1690-m6/*) ;; *) echo "refusing: LAB must be under /Users/a1/lab-1690-m6" >&2; exit 2 ;; esac
+case "$LAB" in $HOME/lab-1690-m6/*) ;; *) echo "refusing: LAB must be under $HOME/lab-1690-m6" >&2; exit 2 ;; esac
 mkdir -p "$LAB"/{bin,logs,models/mlx,keys,db,run,static,pools,home/hf,tmp,provider}
 chmod 700 "$LAB/keys" "$LAB/home"
 [[ -f "$LAB/models/$GGUF" ]] || cp -c "$SRC_LAB/models/$GGUF" "$LAB/models/$GGUF"
@@ -32,8 +32,8 @@ fi
 # pinned GGUF under .lmstudio/models; OMLX_VENV is a venv with oMLX installed
 # from source and setproctitle removed, so its process keeps a command line
 # pidguard can verify. Both are linked, never installed, here.
-LMS_HOME_SRC="${LMS_HOME_SRC:-/Users/a1/lab-1690-m9/lmshome}"
-OMLX_VENV_SRC="${OMLX_VENV_SRC:-/Users/a1/lab-1690-m9/omlx-venv}"
+LMS_HOME_SRC="${LMS_HOME_SRC:-$HOME/lab-1690-m9/lmshome}"
+OMLX_VENV_SRC="${OMLX_VENV_SRC:-$HOME/lab-1690-m9/omlx-venv}"
 if [[ -x "$LMS_HOME_SRC/.lmstudio/bin/lms" && ! -e "$LAB/lmshome" ]]; then ln -s "$LMS_HOME_SRC" "$LAB/lmshome"; fi
 LMS_GGUF="$LAB/lmshome/.lmstudio/models/lmstudio-community/Qwen2.5-0.5B-Instruct-GGUF/$GGUF"
 if [[ -e "$LAB/lmshome" && ! -f "$LMS_GGUF" ]]; then mkdir -p "$(dirname "$LMS_GGUF")" && cp -c "$LAB/models/$GGUF" "$LMS_GGUF"; fi

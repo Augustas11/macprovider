@@ -107,7 +107,7 @@
   },
   "maxPhysicalBlocks" : 12500,
   "mlxSwiftLMPin" : "mlxlm-8aa564dbf780",
-  "modelID" : "\/Users\/a1\/lab-2465\/models\/DaisyRose-27B-4bit",
+  "modelID" : "<home-dir>\/lab-2465\/models\/DaisyRose-27B-4bit",
   "modelTag" : "DaisyRose-27B-4bit",
   "pagedSingleRowCVPct" : 0,
   "pagedSingleRowTPSRuns" : [

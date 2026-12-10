@@ -1,6 +1,6 @@
 #!/bin/bash
 # Studio window for campaign/inkling-cached-turns (#2530): ships a depth-1 clone of the campaign
-# branch HEAD + job files to macstudio:~/lab-inkling-cached-turns/src-<sha12>, takes the GPU lock,
+# branch HEAD + job files to <server-host>:~/lab-inkling-cached-turns/src-<sha12>, takes the GPU lock,
 # starts job/remote.sh detached in its own process group with memguard (10% floor), watches it
 # (stall watcher only; 3 failed ssh probes = BLOCKER STUDIO_SSH_LOST), pulls results, releases the
 # lock. Never pauses or restores live; the block does.
@@ -19,9 +19,11 @@ OWNER=inkling-cached-turns
 STALL_MIN=30
 RLAB='~/lab-inkling-cached-turns'
 PROGRESS='^[0-9:]+ (BLOCKER|JOB_|DISK|BUILD_|IDENTITY|LAB_RELEASE|SERVE_|SELF_CHECK|CB_STATUS|LEG_|TTFT_|CONV_|NATIVE_|UNIT_|ICT_|AC26_)|^(AC26_|ICT_|CB_EVENT|NAT_TRACE|UNIT_CASE|BLOCKER:)'
-SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=20 macstudio)
+STUDIO_SSH=${STUDIO_SSH:-}  # ssh host of the lab Studio; required before the first remote call
+SSH=(ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=20 "$STUDIO_SSH")
 mkdir -p "$OUT" "$(dirname "$LOG")"
 say() { echo "$(date '+%H:%M:%S') $*" | tee -a "$LOG"; }
+[ -n "$STUDIO_SSH" ] || { say "BLOCKER: STUDIO_SSH is unset; set it to the lab Studio ssh host"; exit 2; }
 say "WINDOW_INKLING_CACHED_TURNS run=$RUN_ID log=$LOG"
 for f in remote.sh ac26probe.py ictprobe.py feeds2531.py memguard.sh; do
   [ -f "$JOBDIR/$f" ] || { say "BLOCKER: no $JOBDIR/$f"; exit 2; }
@@ -64,7 +66,7 @@ SRC_R="lab-inkling-cached-turns/src-$SHORT"
 "${SSH[@]}" "mkdir -p $RLAB/logs $RLAB/results && rm -rf ~/$SRC_R" || { say "BLOCKER: Studio lab dir setup failed"; exit 2; }
 tar -C "$STAGE" -czf - src | "${SSH[@]}" "mkdir -p ~/$SRC_R.tmp && tar -xzf - -C ~/$SRC_R.tmp && mv ~/$SRC_R.tmp/src ~/$SRC_R && rmdir ~/$SRC_R.tmp" \
   || { say "BLOCKER: source copy to the Studio failed"; exit 2; }
-say "SHIPPED macstudio:~/$SRC_R"
+say "SHIPPED $STUDIO_SSH:~/$SRC_R"
 PID=$("${SSH[@]}" "bash -s -- $RUN_ID 10 $SRC_R $COMMIT $DIGEST ${JOB_ENV[*]:-}" <<'REMOTE'
 set -m
 run=$1 floor=$2 src=$HOME/$3 commit=$4 digest=$5
@@ -79,7 +81,7 @@ echo "$jp"
 REMOTE
 )
 case "$PID" in ''|*[!0-9]*) say "BLOCKER: remote job did not start (pid='$PID')"; PID=""; exit 4 ;; esac
-say "JOB_STARTED pgid=$PID log=macstudio:$RLAB/logs/job-$RUN_ID.log"
+say "JOB_STARTED pgid=$PID log=$STUDIO_SSH:$RLAB/logs/job-$RUN_ID.log"
 seen=0 stalled=0 sshfail=0
 while :; do
   sleep 60
@@ -103,7 +105,7 @@ while :; do
 done
 say "remote job exited"; PID=""
 mkdir -p "$RES_LOCAL"
-rsync -a --exclude 'metallib/' "macstudio:lab-inkling-cached-turns/results/$RUN_ID/" "$RES_LOCAL/" >> "$LOG" 2>&1 || say "BLOCKER: results pull failed"
-rsync -a "macstudio:lab-inkling-cached-turns/logs/job-$RUN_ID.log" "$RES_LOCAL/" >> "$LOG" 2>&1
+rsync -a --exclude 'metallib/' "$STUDIO_SSH:lab-inkling-cached-turns/results/$RUN_ID/" "$RES_LOCAL/" >> "$LOG" 2>&1 || say "BLOCKER: results pull failed"
+rsync -a "$STUDIO_SSH:lab-inkling-cached-turns/logs/job-$RUN_ID.log" "$RES_LOCAL/" >> "$LOG" 2>&1
 say "RESULTS $RES_LOCAL"
 if grep -q 'JOB_PASS' "$RES_LOCAL/job-$RUN_ID.log" 2>/dev/null; then say "JOB_PASS"; else say "JOB_FAIL"; exit 1; fi

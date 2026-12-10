@@ -153,7 +153,7 @@ class LauncherTests(unittest.TestCase):
         text = LAUNCHER.read_text()
         self.assertIn("|job-glm-gather-qmm-bitwise.sh|", text)
         self.assertIn("|GQMM_SEED|GQMM_TARGETS|", text)
-        self.assertIn('rsync -a "$REPO/scripts/read_swiftpm_pins.py" macstudio:lab-ablit-perf/job/pins/', text)
+        self.assertIn('rsync -a "$REPO/scripts/read_swiftpm_pins.py" "$STUDIO_SSH":lab-ablit-perf/job/pins/', text)
         self.assertIn("|GQMM_|BITWISE_|", text)
 
 

@@ -4,10 +4,10 @@
 # Run under bench.sh:  bench.sh omlx-adapter-1906.sh <out-dir> [smoke]
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906; R=$LAB/runtimes; OUT=$1; MODE=${2:-full}
+LAB=$HOME/lab-1906; R=$LAB/runtimes; OUT=$1; MODE=${2:-full}
 OPORT=18098; PORT=18097; REF=qwen3.6-35b-a3b
 A=$(readlink "$R/omlx-models/$REF")
-B=/Users/a1/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli
+B=$HOME/macprovider-1906-cb-depth/phase3-binary/.build-lab/release/macprovider-cli
 mkdir -p "$OUT"; OP=; SP=
 trap 'kill $SP $OP 2>/dev/null; sleep 5; kill -9 $SP $OP 2>/dev/null' EXIT
 "$R/venv-omlx/bin/omlx" serve --model-dir "$R/omlx-models" --port $OPORT --max-concurrent-requests 32 --no-cache \

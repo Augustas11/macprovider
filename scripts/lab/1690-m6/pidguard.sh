@@ -7,7 +7,7 @@
 #
 # Hard denylist: a command line naming the live provider install or its
 # config is never recorded and never signalled, whatever the PID file says.
-PIDGUARD_DENY=("/Users/a1/macprovider/" ".config/macprovider/config.yaml")
+PIDGUARD_DENY=("$HOME/macprovider/" ".config/macprovider/config.yaml")
 
 pg_ps() { ps -ww -o "$2=" -p "$1" 2>/dev/null; } # pid field
 

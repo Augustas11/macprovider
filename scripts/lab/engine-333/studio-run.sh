@@ -36,7 +36,7 @@ K="$L/window-${WINDOW:-4}"; mkdir -p "$K"
 echo "metallib kernels rc=$? (derived manifest: $K/mlx-metallib-required-kernels.json)"
 
 echo "== base copy of the live install $(date +%T)"
-rm -rf base && cp -R /Users/a1/macprovider base || exit 3
+rm -rf base && cp -R $HOME/macprovider base || exit 3
 
 if [ ! -d mlx-swift-lm ]; then git clone -q https://github.com/Augustas11/mlx-swift-lm.git mlx-swift-lm || exit 4; fi
 git -C mlx-swift-lm fetch -q origin && git -C mlx-swift-lm checkout -q "$LM_REV" || exit 4

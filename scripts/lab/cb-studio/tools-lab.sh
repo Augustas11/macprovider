@@ -1,6 +1,6 @@
 #!/bin/bash
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-L=/Users/a1/lab-cb-sampling; B=$L/bin-tools; O=$L/tools-e2e; mkdir -p $O
+L=$HOME/lab-cb-sampling; B=$L/bin-tools; O=$L/tools-e2e; mkdir -p $O
 lsof -nP -iTCP:18080 -sTCP:LISTEN -t >/dev/null 2>&1 && { echo busy; exit 3; }
 cd $B; (nohup ./macprovider-cli serve --config $B/config.yaml --no-join > $O/serve.out 2> $O/serve.err < /dev/null &)
 for i in $(seq 1 120); do SP=$(lsof -nP -t -iTCP:18080 -sTCP:LISTEN); [ -n "$SP" ] && grep -q "measure OK" $O/serve.err && break; sleep 5; done

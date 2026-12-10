@@ -2,11 +2,11 @@
 # Issue #1906: CB depth at the live request shape (median ~1.8k prompt,
 # ~2.3k output tokens, no prefix reuse), production fused decode. Run under
 # bench.sh so live is paused and resumed.
-#   bench.sh /Users/a1/lab-1906/depth-live-shape-1906.sh <out-dir> [depths]
+#   bench.sh ~/lab-1906/depth-live-shape-1906.sh <out-dir> [depths]
 set -u
 export PATH=/usr/sbin:/opt/homebrew/bin:/usr/bin:/bin
-LAB=/Users/a1/lab-1906
-B=/Users/a1/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
+LAB=$HOME/lab-1906
+B=$HOME/macprovider-1906-cb-depth/phase3-binary/.build/release/macprovider-cli
 OUT=$1; DEPTHS=${2:-8,16,24}; PORT=18090
 mkdir -p "$OUT"
 echo "binary_sha256 $(shasum -a 256 $B | cut -d' ' -f1)" | tee "$OUT/header.txt"

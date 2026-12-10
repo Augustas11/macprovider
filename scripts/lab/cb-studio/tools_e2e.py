@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """SPEC-038 AC-6c hardware check: tool and structured-output rows, serial vs batched (greedy)."""
+import os
 import concurrent.futures as cf, http.client, json, sys, uuid
 PORT = int(sys.argv[1]); M = "qwen/qwen3.6-27b"
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Get current weather for a city",
@@ -73,4 +74,4 @@ with cf.ThreadPoolExecutor(8) as ex:
 cok = all(r["status"] == 200 for r in conc) and all(r["tool_calls"] for r, j in zip(conc, jobs) if j[0] == "tool")
 print(json.dumps({"concurrent8": [{"kind": j[0], "stream": j[2], "status": r["status"], "finish": r["finish"], "tool_calls": r["tool_calls"][:1]} for j, r in zip(jobs, conc)], "ok": cok}), flush=True)
 print("AC6C_RESULT", "PASS" if ok and cok else "FAIL")
-json.dump(results, open("/Users/a1/lab-cb-sampling/tools-e2e.json", "w"), indent=1)
+json.dump(results, open(os.path.expanduser("~/lab-cb-sampling/tools-e2e.json"), "w"), indent=1)

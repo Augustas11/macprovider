@@ -5,7 +5,7 @@
 # streams keep the engine busy), REPEAT times each. Lab only (rig.sh).
 #   disconnect_rerun.sh RUN [ENGINES]
 set -euo pipefail
-export LAB="${LAB:-/Users/a1/lab-1690-m6/m9}"
+export LAB="${LAB:-$HOME/lab-1690-m6/m9}"
 HERE="$(cd "$(dirname "$0")" && pwd)"
 RIG="$HERE/../1690-m6/rig.sh"
 . "$HERE/env.sh"

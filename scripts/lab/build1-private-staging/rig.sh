@@ -10,7 +10,7 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 export WT="${WT:-$(cd "$HERE/../../.." && pwd)}"
 BASE_RIG="$WT/scripts/lab/1690-m6/rig.sh"
 
-export LAB="${LAB:-/Users/a1/lab-build1-private-staging}"
+export LAB="${LAB:-$HOME/lab-build1-private-staging}"
 export PATH="${GO_BIN:-$HOME/sdk/go1.26.11/bin}:$PATH"
 export ENGINE=native
 export LAB_ROW_KEY=orcarouter/qwen3.8-27b-uncensored
@@ -37,8 +37,8 @@ DISCOVERY_SNAPSHOT="$BUILD1_PRIVATE_HF_CACHE/hub/models--orcarouter--Qwen3.8-27B
 
 if [[ "${1:-}" != build-feed ]]; then
   case "$LAB" in
-    /Users/a1/lab-build1-private-staging|/Users/a1/lab-build1-private-staging/*) ;;
-    *) printf 'refusing: LAB must stay under /Users/a1/lab-build1-private-staging\n' >&2; exit 2 ;;
+    $HOME/lab-build1-private-staging|$HOME/lab-build1-private-staging/*) ;;
+    *) printf 'refusing: LAB must stay under ~/lab-build1-private-staging\n' >&2; exit 2 ;;
   esac
 fi
 
