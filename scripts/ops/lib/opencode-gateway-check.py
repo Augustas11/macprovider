@@ -41,8 +41,13 @@ MAX_OUTPUT_TOKENS = 1024
 MIN_CONTEXT_TOKENS = 16384
 RUN_TIMEOUT_SECONDS = 150
 HTTP_TIMEOUT_SECONDS = 90
+# Gateway IDs -> served artifact. The clean public IDs (MalibuAI/malibu-core#117)
+# resolve to the same catalog keys; keep in step with malibu-qwen-system.mjs.
+CODER_ARTIFACT = "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"
 MODEL_BINDINGS = {
-    "qwen3-coder-30b-a3b-instruct": "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
+    "qwen3-coder-30b": CODER_ARTIFACT,
+    "qwen3-30b-2507": "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit",
+    "qwen3-coder-30b-a3b-instruct": CODER_ARTIFACT,
     "qwen3-30b-a3b-instruct-2507": "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit",
 }
 MODELS = tuple(MODEL_BINDINGS)
@@ -764,8 +769,7 @@ def _config(model: str, context: int, base_url: str, plugin: Path | None = None)
     if model in MODEL_BINDINGS or model in MODEL_BINDINGS.values():
         # Match the app's model-scoped HTTP fields without replacing the stock agent.
         sampling = {"temperature": 0.7, "top_p": 0.8, "top_k": 20}
-        if model in ("qwen3-coder-30b-a3b-instruct",
-                     "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"):
+        if model in ("qwen3-coder-30b", "qwen3-coder-30b-a3b-instruct", CODER_ARTIFACT):
             sampling["repetition_penalty"] = 1.05
         entry.update({"temperature": True, "options": sampling})
     value = {
