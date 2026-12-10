@@ -1956,9 +1956,9 @@ mainland-provider installer handoff.
   campaign lands, or when the operator asks. Runbook:
   `docs/runbooks/lab-campaign-loop.md`.
 - Update this file when a CLI change merges, a candidate is cut, or an e2e
-  track runs. If the update is **only** this file (or other docs), push
-  direct to `origin/main` — no PR, do not wait for CI. If it rides with a
-  code change, put it in that PR. A merged CLI row is not by itself a cut
+  track runs. If the update is **only** this file (or other docs), land it
+  by its own small PR (`main` is protected and accepts no direct pushes; see
+  `AGENTS.md`). If it rides with a code change, put it in that PR. A merged CLI row is not by itself a cut
   trigger.
 - Republish `get.malibu.tech/install.sh` from `main` or from a tag → update
   this file the same day (date, SHA-256, whether parity vs current stable is

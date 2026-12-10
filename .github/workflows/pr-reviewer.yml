@@ -214,6 +214,7 @@ jobs:
           PR_NUMBER: ${{ needs.verify.outputs.number }}
           RUN_HEAD_SHA: ${{ needs.verify.outputs.sha }}
           HOLD_REASON: ${{ needs.verify.outputs.hold_reason }}
+          HOLD_TRUSTED: ${{ needs.verify.outputs.trusted }}
         run: |
           set -euo pipefail
           if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
@@ -224,10 +225,13 @@ jobs:
             HOLD_REASON="not reviewed; dispatch to review"
           fi
           # Never overwrite a pending, success, or failure that another run wrote for this pull request: an older or
-          # cancelled run must not clobber a newer live review or its result.
+          # cancelled run must not clobber a newer live review or its result. A hold for an untrusted pull request also
+          # yields to a writer's pull request that reached the same commit in the meantime.
+          guard_prefix="PR #$PR_NUMBER:"
+          [[ "$HOLD_TRUSTED" == true ]] || guard_prefix="PR #"
           this_run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           newest="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RUN_HEAD_SHA/statuses?per_page=100" |
-            jq -c --arg prefix "PR #$PR_NUMBER:" '[.[] | select(.context == "pr-reviewer")] | first // {}
+            jq -c --arg prefix "$guard_prefix" '[.[] | select(.context == "pr-reviewer")] | first // {}
               | select((.description // "") | startswith($prefix)) // {}')"
           if jq -e --arg run "$this_run" '(.state // "") as $s
               | (($s == "pending" and ((now - ((.created_at // "1970-01-01T00:00:00Z") | fromdateiso8601)) < 1800))
@@ -261,6 +265,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+            echo "::error::Re-running pr-reviewer jobs is not supported; dispatch a new review instead (see AGENTS.md)."
+            exit 1
+          fi
           if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Invalid pull request number or head SHA."
             exit 1
@@ -313,11 +321,23 @@ jobs:
           curl -fsSL "https://github.com/anomalyco/opencode/releases/download/v${OPENCODE_VERSION}/${OPENCODE_ARCHIVE}" \
             -o "$RUNNER_TEMP/${OPENCODE_ARCHIVE}"
           echo "${OPENCODE_SHA256}  $RUNNER_TEMP/${OPENCODE_ARCHIVE}" | sha256sum -c -
-          mkdir -p "$HOME/.opencode/bin"
-          tar -xzf "$RUNNER_TEMP/${OPENCODE_ARCHIVE}" -C "$HOME/.opencode/bin"
-          chmod 755 "$HOME/.opencode/bin/opencode"
-          test -x "$HOME/.opencode/bin/opencode"
-          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+          # Outside $HOME/.opencode: opencode installs packages into that global folder when it exists.
+          bin="$RUNNER_TEMP/reviewer-bin"
+          mkdir -p "$bin"
+          tar -xzf "$RUNNER_TEMP/${OPENCODE_ARCHIVE}" -C "$bin"
+          chmod 755 "$bin/opencode"
+          test -x "$bin/opencode"
+          # opencode downloads ripgrep without a hash check when rg is not on PATH; provide a pinned copy.
+          RG_VERSION="15.1.0"
+          RG_ARCHIVE="ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          RG_SHA256="1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599"
+          curl -fsSL "https://github.com/BurntSushi/ripgrep/releases/download/${RG_VERSION}/${RG_ARCHIVE}" \
+            -o "$RUNNER_TEMP/${RG_ARCHIVE}"
+          echo "${RG_SHA256}  $RUNNER_TEMP/${RG_ARCHIVE}" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/${RG_ARCHIVE}" -C "$RUNNER_TEMP" --strip-components=1 "ripgrep-${RG_VERSION}-x86_64-unknown-linux-musl/rg"
+          install -m 755 "$RUNNER_TEMP/rg" "$bin/rg"
+          "$bin/rg" --version > /dev/null
+          echo "$bin" >> "$GITHUB_PATH"
 
       - name: Install pinned reviewer dependencies
         # opencode installs @opencode-ai/plugin into .opencode at startup. Installing the committed lockfile first,
@@ -390,12 +410,17 @@ jobs:
             else
               # Invisible and bidirectional-control characters (Unicode default-ignorable code points and bidi controls).
               # grep exit 1 means none; any other failure fails closed.
+              # Only added lines and the title/body are checked: context and removed lines are already on main. An emoji
+              # presentation selector (U+FE0F) or joiner (U+200D) is allowed only right after an emoji.
               hidden=0
-              LC_ALL=C.UTF-8 grep -qaP '[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}-\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FE00}-\x{FE0F}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFF8}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}]' \
-                .pr-review/diff.patch .pr-review/pull-request.json || hidden=$?
+              grep -aE '^\+' .pr-review/diff.patch > "$RUNNER_TEMP/added-lines.txt" || true
+              emoji='\x{00A9}\x{00AE}\x{203C}-\x{3299}\x{1F000}-\x{1FAFF}'
+              LC_ALL=C.UTF-8 grep -qaP "[\x{00AD}\x{034F}\x{061C}\x{115F}\x{1160}\x{17B4}\x{17B5}\x{180B}-\x{180F}\x{200B}\x{200C}\x{200E}\x{200F}\x{2028}-\x{202E}\x{2060}-\x{206F}\x{3164}\x{FE00}-\x{FE0E}\x{FEFF}\x{FFA0}\x{FFF0}-\x{FFF8}\x{1BCA0}-\x{1BCA3}\x{1D173}-\x{1D17A}\x{E0000}-\x{E0FFF}]|(?<![${emoji}])\x{FE0F}|(?<![${emoji}\x{FE0F}])\x{200D}|\x{200D}(?![${emoji}])" \
+                "$RUNNER_TEMP/added-lines.txt" .pr-review/pull-request.json || hidden=$?
+              # Allowed: known media/font types added or changed, and any deletion. The whole line must match.
               grep -aE '^Binary files ' .pr-review/diff.patch > "$RUNNER_TEMP/binary-files.txt" || true
               unknown_binary=0
-              grep -viE '(\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp3|mp4|m4a|wav|webm|mov)|/dev/null) differ$' \
+              grep -viE '^Binary files ((a/.+|/dev/null) and b/.+\.(png|jpe?g|gif|webp|avif|ico|icns|bmp|tiff?|pdf|woff2?|ttf|otf|eot|mp3|mp4|m4a|wav|webm|mov)|a/.+ and /dev/null) differ$' \
                 "$RUNNER_TEMP/binary-files.txt" > /dev/null || unknown_binary=$?
             fi
             if [[ -n "$skip_reason" ]]; then
@@ -446,7 +471,7 @@ jobs:
           rm -f "$PR_REVIEW_READY_FILE"
 
           opencode run --agent pr-reviewer -m "$REVIEWER_MODEL" --format json > "$EVENTS_FILE" <<'EOF'
-          Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging through it if a read returns only part of it; lines longer than 1000 bytes are wrapped. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
+          Review this pull request using the trusted reviewer instructions. Start with `.pr-review/pull-request.json`, `.pr-review/diff.patch`, and `AGENTS.md`. Read relevant `specs/`, `schemas/`, `ops/`, `phase3-binary/`, and nearby default-branch files when relevant to the changed files. Read all of `.pr-review/diff.patch`, paging with offset until a read reports the end of the file (a clean verdict counts only if your reads cover every line); lines longer than 1000 bytes are wrapped. Use only the read, glob, grep, and mark-pr-ready tools. Return only the final review comment in the agent's required output format. Never include progress narration or passed-check summaries.
           EOF
 
           # Keep every text part: findings written before a later "no findings" part must not be dropped.
@@ -461,15 +486,41 @@ jobs:
             exit 1
           fi
 
+          # A clean verdict counts only if the reviewer's completed reads of the diff cover every line. The ranges come
+          # from the read tool's metadata, not from file text or the model; the line count is computed here.
+          diff_lines="$(wc -l < .pr-review/diff.patch | tr -d ' ')"
+          if [[ -s .pr-review/diff.patch && "$(tail -c 1 .pr-review/diff.patch | od -An -tx1 | tr -d ' ')" != 0a ]]; then
+            diff_lines=$((diff_lines + 1))
+          fi
+          covered="$(jq -s '
+              [.[] | select(.type == "tool_use" and .part.tool == "read" and .part.state.status == "completed")
+                | select((.part.state.input.filePath // "") | test("(^|/)\\.pr-review/diff\\.patch$"))
+                | .part.state.metadata.display | select(.lineStart != null and .lineEnd != null)
+                | {from: (.lineStart | tonumber), to: (.lineEnd | tonumber)}]
+              | sort_by(.from)
+              | reduce .[] as $r (0; if $r.from <= . + 1 and $r.to > . then $r.to else . end)
+            ' "$EVENTS_FILE")"
+          read_all=false
+          if [[ "$covered" =~ ^[0-9]+$ ]] && (( covered >= diff_lines )); then
+            read_all=true
+          else
+            echo "::warning::The reviewer read lines 1-${covered:-0} of ${diff_lines} in the diff; a clean verdict will not count."
+          fi
+
           # Hand the result to the post job through a job output, which reaches it as an environment variable (one
           # variable is limited to 128 KiB). Output over 90 KB collapses into one truncated part, which is never clean.
           ready=false
-          [[ -f "$PR_REVIEW_READY_FILE" ]] && ready=true
+          [[ -f "$PR_REVIEW_READY_FILE" && "$read_all" == true ]] && ready=true
           jq -c . "$PARTS_FILE" > "$RUNNER_TEMP/parts.min.json"
           if (( $(wc -c < "$RUNNER_TEMP/parts.min.json") > 90000 )); then
             jq -r 'join("\n\n")' "$PARTS_FILE" > "$RUNNER_TEMP/parts.all.txt"
-            head -c 60000 "$RUNNER_TEMP/parts.all.txt" > "$RUNNER_TEMP/parts.cut.txt"
-            jq -Rsc '[. + "\n\n_(reviewer output truncated)_"]' "$RUNNER_TEMP/parts.cut.txt" > "$RUNNER_TEMP/parts.min.json"
+            keep=60000
+            while :; do
+              head -c "$keep" "$RUNNER_TEMP/parts.all.txt" > "$RUNNER_TEMP/parts.cut.txt"
+              jq -Rsc '[. + "\n\n_(reviewer output truncated)_"]' "$RUNNER_TEMP/parts.cut.txt" > "$RUNNER_TEMP/parts.min.json"
+              (( $(wc -c < "$RUNNER_TEMP/parts.min.json") <= 90000 )) && break
+              keep=$((keep / 2))
+            done
           fi
           {
             echo "ready=$ready"
@@ -503,6 +554,10 @@ jobs:
           set -euo pipefail
           if ! [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,9}$ && "$RUN_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Invalid pull request number or head SHA."
+            exit 1
+          fi
+          if [[ "${GITHUB_RUN_ATTEMPT:-1}" != 1 ]]; then
+            echo "::error::Re-running pr-reviewer jobs is not supported; dispatch a new review instead (see AGENTS.md)."
             exit 1
           fi
           if [[ "$REVIEW_RESULT" != success ]]; then
@@ -559,7 +614,7 @@ jobs:
 
           if [[ "$verdict" == error ]]; then
             gh api "repos/$GITHUB_REPOSITORY/statuses/$RUN_HEAD_SHA" -f state=error -f context=pr-reviewer \
-              -f description="PR #$PR_NUMBER: reviewer did not confirm its verdict; dispatch to retry" \
+              -f description="PR #$PR_NUMBER: reviewer did not confirm its verdict or read the whole diff; dispatch to retry" \
               -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
             exit 0
           fi
