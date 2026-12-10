@@ -100,8 +100,8 @@ enum ConnectedAppConfiguration {
     static let piProviderPackage = "@malibu-ai/pi-provider"
     static let piInstallCommand = "pi install npm:@malibu-ai/pi-provider"
     static let piLoginCommand = "/login malibu"
-    static let piProviderSummary = "Install the official @malibu-ai/pi-provider package to connect pi directly to Malibu Network (https://api.malibu.tech/v1) with live 36-model catalog sync and a live TEE: Intel TDX footer indicator on attested TEE routes."
-    static let piProviderDocsURL = URL(string: "https://malibu.tech/docs/guides/pi-provider")!
+    static let piProviderSummary = "Install the official @malibu-ai/pi-provider package to connect pi directly to Malibu Network (https://api.malibu.tech/v1) with live 36-model catalog sync and a TEE: Intel TDX footer indicator on confidential TEE routes."
+    static let piProviderDocsURL = URL(string: "https://malibu.tech/docs")!
     static let piProviderPackageURL = URL(string: "https://www.npmjs.com/package/@malibu-ai/pi-provider")!
     static let piModelsURL = URL(string: "https://malibu.tech/models")!
     static let piVerifyURL = URL(string: "https://malibu.tech/verify/")!
