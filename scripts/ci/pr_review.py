@@ -43,12 +43,14 @@ VERDICTS = ("ready", "changes_requested")
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 MARKER_RE = re.compile(r"<!--", re.I)
 
-# Files whose diff a reviewer cannot usefully read. They are left out of the prompt but never block a ready verdict.
-SKIP_NAMES = {
+# Dependency lock and pin files. They are sent last (after source, tests and everything else); one that does not fit in
+# the budget counts as omitted and blocks a ready verdict, so a supply-chain change never passes unseen.
+LOCK_NAMES = {
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb", "go.sum",
     "Cargo.lock", "poetry.lock", "uv.lock", "Pipfile.lock", "Gemfile.lock", "composer.lock", "Package.resolved",
     "flake.lock",
 }
+# Files whose diff a reviewer cannot usefully read. They are left out of the prompt and do not block a ready verdict.
 SKIP_SUFFIXES = (".snap", ".min.js", ".min.css", ".map", ".pb.go")
 SKIP_DIRS = ("__snapshots__/",)
 SOURCE_SUFFIXES = (
@@ -130,15 +132,16 @@ def chunk_path(chunk: str) -> str:
 
 
 def classify(path: str, chunk: str) -> str:
-    """'skip' for lockfiles, snapshots, binaries and generated bundles; otherwise a priority bucket."""
+    """'skip' for snapshots, binaries and generated bundles; otherwise a priority bucket ('lock' goes last)."""
     name = path.rsplit("/", 1)[-1]
     if (
-        name in SKIP_NAMES
-        or path.endswith(SKIP_SUFFIXES)
+        path.endswith(SKIP_SUFFIXES)
         or any(d in path for d in SKIP_DIRS)
         or re.search(r"^(Binary files |GIT binary patch)", chunk, re.M)
     ):
         return "skip"
+    if name in LOCK_NAMES:
+        return "lock"
     lower = path.lower()
     if lower.startswith(SPEC_PREFIXES) or name in ("AGENTS.md", "CLAUDE.md", "Makefile", "Dockerfile"):
         return "source"
@@ -150,13 +153,13 @@ def classify(path: str, chunk: str) -> str:
 
 
 def select_diff(text: str, budget: int = MAX_DIFF_BYTES) -> tuple[str, dict]:
-    """Fit the diff into budget bytes: source/spec files first, then tests, then the rest.
+    """Fit the diff into budget bytes: source/spec files first, then tests, then the rest, then lockfiles.
 
     Returns the selected diff (files kept in their original order) and coverage info: skipped files (never block
     ready), omitted files and truncated files (reviewable content the model did not see, which blocks ready).
     """
     chunks = split_diff(text)
-    order = {"source": 0, "test": 1, "other": 2}
+    order = {"source": 0, "test": 1, "other": 2, "lock": 3}
     kept: dict[int, str] = {}
     coverage = {"skipped": [], "omitted": [], "truncated": [], "files": len(chunks)}
     candidates = []
@@ -200,7 +203,7 @@ findings list when there is nothing actionable. Never include secrets or credent
 def build_messages(instructions: str, pr: dict, agents_md: str, diff: str, coverage: dict) -> list[dict]:
     notes = []
     if coverage["skipped"]:
-        notes.append("Left out as lockfiles, snapshots, binaries or generated bundles: " + ", ".join(coverage["skipped"][:50]))
+        notes.append("Left out as snapshots, binaries or generated bundles: " + ", ".join(coverage["skipped"][:50]))
     if coverage["omitted"] or coverage["truncated"]:
         notes.append(
             "Left out or cut for size (do not guess about them): "
@@ -454,7 +457,7 @@ def format_comment(result: dict, sha: str, head: str | None) -> tuple[str, bool]
             lines += ["", f"_{result['dropped_findings']} more findings were left out._"]
         skipped = (result.get("coverage") or {}).get("skipped") or []
         if skipped:
-            lines += ["", f"_Not reviewed (lockfiles, snapshots, binaries, generated): {inline(', '.join(skipped[:20]))}"
+            lines += ["", f"_Not reviewed (snapshots, binaries, generated bundles): {inline(', '.join(skipped[:20]))}"
                           + (f" and {len(skipped) - 20} more" if len(skipped) > 20 else "") + "._"]
     if skip:
         footer = "<sub>pr-reviewer | model not called</sub>"

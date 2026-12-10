@@ -150,14 +150,27 @@ class ParseTests(unittest.TestCase):
 
 
 class DiffTests(unittest.TestCase):
-    def test_skips_lockfiles_snapshots_binaries(self):
-        text = (diff_for("src/app.py") + diff_for("package-lock.json") + diff_for("ui/__snapshots__/x.snap")
+    def test_skips_snapshots_binaries(self):
+        text = (diff_for("src/app.py") + diff_for("ui/__snapshots__/x.snap")
                 + "diff --git a/img/a.bin b/img/a.bin\nBinary files a/img/a.bin and b/img/a.bin differ\n")
         selected, coverage = pr.select_diff(text)
         self.assertIn("src/app.py", selected)
-        self.assertNotIn("package-lock.json", selected)
-        self.assertEqual(sorted(coverage["skipped"]), ["img/a.bin", "package-lock.json", "ui/__snapshots__/x.snap"])
+        self.assertEqual(sorted(coverage["skipped"]), ["img/a.bin", "ui/__snapshots__/x.snap"])
         self.assertEqual(coverage["omitted"], [])
+
+    def test_lockfiles_are_reviewed_last(self):
+        text = diff_for("package-lock.json") + diff_for("src/app.py")
+        selected, coverage = pr.select_diff(text)
+        self.assertIn("package-lock.json", selected)
+        self.assertEqual(coverage["skipped"], [])
+
+    def test_lockfile_over_budget_blocks_ready(self):
+        big = ("+" + "q" * 99 + "\n") * 200
+        text = diff_for("src/app.py", big) + diff_for("phase3-binary/Package.resolved", big)
+        _, coverage = pr.select_diff(text, budget=21_000)
+        self.assertEqual(coverage["omitted"] + coverage["truncated"], ["phase3-binary/Package.resolved"])
+        result = {"verdict": "ready", "findings": [], "coverage": coverage}
+        self.assertFalse(pr.is_ready(result))
 
     def test_budget_prioritizes_source_and_specs(self):
         big = "+" + "y" * 5000 + "\n"
@@ -259,6 +272,77 @@ class VerdictTests(unittest.TestCase):
         self.assertNotIn("@someone", comment)
         self.assertNotIn("#12", comment)
         self.assertFalse(ready)
+
+
+class PostTests(unittest.TestCase):
+    SHA = "c" * 40
+
+    def setUp(self):
+        self.calls: list[tuple] = []
+        self.head = self.SHA
+        self.env = {"GH_TOKEN": "t", "GITHUB_REPOSITORY": "o/r", "PR_NUMBER": "7", "RUN_HEAD_SHA": self.SHA}
+        self._gh, self._environ = pr.gh, dict(pr.os.environ)
+        pr.os.environ.update(self.env)
+
+        def fake_gh(method, path, token, payload=None):
+            self.calls.append((method, path, payload))
+            if method == "GET":
+                return {"head": {"sha": self.head}}
+            return {"html_url": "https://example.invalid/c/1"} if path.endswith("/comments") else {}
+
+        pr.gh = fake_gh
+
+    def tearDown(self):
+        pr.gh = self._gh
+        pr.os.environ.clear()
+        pr.os.environ.update(self._environ)
+
+    def post(self, result=None, skip=None):
+        import tempfile
+        args = ["post", "--skip-reason", skip] if skip else ["post", "--result"]
+        if not skip:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as fh:
+                json.dump(result, fh)
+            args.append(fh.name)
+        self.assertEqual(pr.main(args), 0)
+        status = next(p for m, path, p in self.calls if "/statuses/" in path)
+        labeled = any("/labels" in path for _, path, _ in self.calls)
+        return status, labeled
+
+    def result(self, verdict, findings=()):
+        return {"verdict": verdict, "summary": "s", "findings": list(findings), "model": "m", "elapsed": 1,
+                "coverage": {"skipped": [], "omitted": [], "truncated": []}}
+
+    def test_ready_sets_success_and_label(self):
+        status, labeled = self.post(self.result("ready"))
+        self.assertEqual(status["state"], "success")
+        self.assertEqual(status["context"], "pr-reviewer")
+        self.assertTrue(status["description"].startswith("PR #7:"))
+        self.assertTrue(labeled)
+
+    def test_changes_requested_sets_failure(self):
+        high = {"severity": "high", "file": "a", "line": 1, "title": "t", "body": "b"}
+        status, labeled = self.post(self.result("changes_requested", [high]))
+        self.assertEqual(status["state"], "failure")
+        self.assertFalse(labeled)
+
+    def test_skip_reason_sets_failure(self):
+        status, labeled = self.post(skip="hidden-unicode")
+        self.assertEqual(status["state"], "failure")
+        self.assertFalse(labeled)
+
+    def test_stale_head_sets_status_but_no_label(self):
+        self.head = "d" * 40
+        status, labeled = self.post(self.result("ready"))
+        self.assertEqual(status["state"], "success")
+        self.assertFalse(labeled)
+        comment = next(p for m, path, p in self.calls if path.endswith("/comments"))
+        self.assertIn("Stale:", comment["body"])
+
+    def test_status_goes_to_reviewed_sha(self):
+        self.head = "d" * 40
+        self.post(self.result("ready"))
+        self.assertTrue(any(path.endswith(f"/statuses/{self.SHA}") for _, path, _ in self.calls))
 
 
 if __name__ == "__main__":
