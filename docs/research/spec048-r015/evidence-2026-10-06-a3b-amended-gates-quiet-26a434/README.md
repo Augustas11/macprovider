@@ -112,7 +112,7 @@ kickstart restarted it once more. Sending the resume restored service
 within 80 s. The next quiet window must resume before restarting.
 
 Restore verification (09:45-09:47Z): the process (pid 67071) runs
-`/Users/a1/macprovider/macprovider-cli serve` from the same live binary
+`<home-dir>/macprovider/macprovider-cli serve` from the same live binary
 (SHA-256 `a6ea51d7ad19359a21fac63995194523264035fbca2ab32dceeede9d9da739bb`,
 v1.8.217). Status is `ready` / `buyer_serving`, it is connected to
 `wss://coordinator.malibu.tech`, and the catalog release is

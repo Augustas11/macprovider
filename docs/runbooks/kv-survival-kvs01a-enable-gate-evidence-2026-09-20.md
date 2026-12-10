@@ -28,8 +28,8 @@ identity. No prompts, no conversation keys, no bearer headers.
 
 | Role | Path | SHA-256 | Identity |
 | --- | --- | --- | --- |
-| 30-cycle + purge lab CLI | `/Users/a1/.local/state/kvs-01a/run/macprovider-cli` | `dd28a66e3325c47272eafaadebfcf487dff3d6c0d2d1be829a32c9d7179d3e83` | worktree build of #1648 login-keychain KV DEKs; `--version` still `1.8.123` |
-| Packaged Studio canary | `/Users/a1/macprovider/macprovider-cli` and `/Users/a1/candidate-v1.8.172/install/macprovider-cli` | `7bd43fe8582206043b70e95b8bc232eb0826511832fc43ff0ffe91555c92ac60` | `Augustas11/macprovider:v1.8.172@c512d342b1df6c495afeabbe49eaca74a98107c4` (includes #1648 and #1650) |
+| 30-cycle + purge lab CLI | `<home-dir>/.local/state/kvs-01a/run/macprovider-cli` | `dd28a66e3325c47272eafaadebfcf487dff3d6c0d2d1be829a32c9d7179d3e83` | worktree build of #1648 login-keychain KV DEKs; `--version` still `1.8.123` |
+| Packaged Studio canary | `<home-dir>/macprovider/macprovider-cli` and `<home-dir>/candidate-v1.8.172/install/macprovider-cli` | `7bd43fe8582206043b70e95b8bc232eb0826511832fc43ff0ffe91555c92ac60` | `Augustas11/macprovider:v1.8.172@c512d342b1df6c495afeabbe49eaca74a98107c4` (includes #1648 and #1650) |
 
 `--version` prints `1.8.123` on both: candidate tags do not bump `binaryVersion`.
 

@@ -14,7 +14,7 @@ host, and you need no production credential of any kind.
 
 The rig already exists: `scripts/lab/1690-m6/` (rig, pool setup, buyer,
 cases) and `scripts/lab/1690-e2e/` (request matrix, invariants, summary).
-It was written on a Mac Studio, so a few defaults point at `/Users/a1/...`.
+It was written on a Mac Studio, so a few defaults point at `$HOME/...` on that machine.
 Every one of them is overridable with an environment variable (§2).
 
 ## 0. Do not

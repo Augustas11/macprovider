@@ -8,7 +8,7 @@ CLI) was built on the Mac Studio from one export of the harness branch
 this doc. Mixed pairings used `origin/main` `d967bc6d` coordinator and gateway
 binaries built from a detached `origin/main` worktree.
 **Host:** Mac Studio (M3 Ultra, 256 GB), isolated 127.0.0.1:191xx, lab dirs
-`/Users/a1/lab-1690-m6/e2e`, `.../e2e-mixA`, `.../e2e-mixB`.
+`<home-dir>/lab-1690-m6/e2e`, `.../e2e-mixA`, `.../e2e-mixB`.
 **Harness:** `scripts/lab/1690-e2e/` (new) plus `scripts/lab/1690-m6/`
 (`rig.sh`, `serve.sh`, `write_configs.py` extended). Model: Qwen2.5-0.5B
 (MLX 4-bit for native and mlx_lm.server, Q4_K_M GGUF for llama.cpp, Ollama
@@ -185,13 +185,13 @@ check flags it (the fix is operational).
 `12bc0ed2`, F4 `550dc3c7`, F2 `de721874`, F11 docs `5c4a7c94`, F9
 `97b22eb3`, harness `39b51ce1`). **Harness:** `e2e/1690-postfix` on top of
 it. Every lab binary was rebuilt from that tree into a fresh
-`LAB=/Users/a1/lab-1690-m6/e2e-post`: coordinator, coordinator-cli, gateway,
+`LAB=<home-dir>/lab-1690-m6/e2e-post`: coordinator, coordinator-cli, gateway,
 labtool, the lab CLI, and the lab native CLI with the `static_swift` patch
 (confirmed in both exported trees). Mixed pairings: fresh
 `e2e-post-mixA` / `e2e-post-mixB` with the same origin/main `d967bc6d`
 binaries. Driver: `LAB/postfix.sh`; log `LAB/postfix.out`.
 
-**Memory guard:** another agent's lab (`/Users/a1/lab-1690-f9`, F3 work) runs
+**Memory guard:** another agent's lab (`<home-dir>/lab-1690-f9`, F3 work) runs
 on the Studio. Before every engine start, the driver waited while any
 `lab-1690-f9` serve or engine process existed. It waited once, 06:31:27 →
 06:32:27Z. Memory stayed ≥ 98% free.
@@ -583,7 +583,7 @@ the other session's swap, not this run. At the end: no lab process and no
 
 ```bash
 # on the Studio, in a worktree of e2e/1690-harness
-LAB=/Users/a1/lab-1690-m6/e2e scripts/lab/1690-e2e/setup.sh
+LAB=$HOME/lab-1690-m6/e2e scripts/lab/1690-e2e/setup.sh
 . scripts/lab/1690-e2e/env.sh
 LAB=... scripts/lab/1690-m6/rig.sh model && ... rig.sh build && ... rig.sh build-native
 LAB=... scripts/lab/1690-e2e/full_run.sh R1   # engines, faults, observe
