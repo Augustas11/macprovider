@@ -20,9 +20,11 @@ the laws live.
    (or `make golden-check` for core changes) passes with zero lint violations,
    all formal specs + broken-config checks green, drift lock synced, DB-trace
    conformance green, boundary fuzz seeds green, and seeded-DB E2E green.
-4. **Done means live.** Merge once CI is green, record any remaining live
-   rollout step in `docs/releases/`, deploy through `scripts/ops/` only, and
-   delete merged worktrees/branches the same day.
+4. **Done means live.** Merge only after `ci-required` and `pr-reviewer` are
+   green and the 4-lane audit is 0 C/H/M (see the `pr-reviewer` gate under
+   Operational Discipline), record any remaining live rollout step in
+   `docs/releases/`, deploy through `scripts/ops/` only, and delete merged
+   worktrees/branches the same day.
 5. **Never publish internal information on GitHub** (keys, IPs, private hosts,
    machine names, home paths, supplier/margin/customer/audit details).
 

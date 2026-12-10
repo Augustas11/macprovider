@@ -41,7 +41,7 @@ Focus only on actionable problems introduced by the pull request:
 - security, `ctl.sock` IPC auth, file/symlink/permission checks, code signing/notarization/Sparkle update integrity, and credential handling
 - public-safety leaks (secrets, API keys, private keys, `.env` values, private IPs/hostnames, local home directory paths, provider IDs, or internal operational/supplier/margin/customer details)
 - violations of `AGENTS.md`, `specs/`, or `schemas/`
-- missing tests when changed behavior creates a concrete regression risk, and missing 4-lane audit evidence on sensitive changes
+- missing tests when changed behavior creates a concrete regression risk
 
 Do not report style preferences, speculative concerns, or pre-existing problems unrelated to the diff. Do not claim to have run commands, opened external links, or executed tests. Do not edit files or attempt to post comments yourself.
 
