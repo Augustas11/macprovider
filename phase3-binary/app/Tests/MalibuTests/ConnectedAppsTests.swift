@@ -52,6 +52,7 @@ final class ConnectedAppsTests: XCTestCase {
             "permission": ["bash": "ask"]
         ]
         for id in [
+            "qwen3-coder-30b", "qwen3-30b-2507",
             "qwen3-coder-30b-a3b-instruct", "qwen3-30b-a3b-instruct-2507",
             "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
             "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"
@@ -71,7 +72,7 @@ final class ConnectedAppsTests: XCTestCase {
             let entry = try XCTUnwrap(models[id] as? [String: Any])
             XCTAssertEqual(entry["temperature"] as? Bool, true)
             var expectedSampling: [String: Double] = ["temperature": 0.7, "top_p": 0.8, "top_k": 20]
-            if id == "qwen3-coder-30b-a3b-instruct" ||
+            if id == "qwen3-coder-30b" || id == "qwen3-coder-30b-a3b-instruct" ||
                 id == "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit" {
                 expectedSampling["repetition_penalty"] = 1.05
             }
@@ -90,6 +91,7 @@ final class ConnectedAppsTests: XCTestCase {
         for id in [
             "other/model", "qwen3-32b", "qwen/qwen3-30b-a3b-instruct-2507",
             "qwen3-coder-30b-a3b-instruct-extra", "QWEN3-CODER-30B-A3B-INSTRUCT",
+            "qwen3-coder-30b-extra", "QWEN3-CODER-30B", "malibu/qwen3-coder-30b", "qwen3-30b",
             "qwen3-30b-a3b-instruct-2507-extra",
             "mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit",
             "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit-extra"
@@ -514,7 +516,7 @@ final class ConnectedAppsTests: XCTestCase {
 
     func testOpenCodeQwenLauncherRequiresPinnedClientAfterDeletingKeyHandoff() throws {
         for id in [
-            "qwen3-coder-30b-a3b-instruct", "qwen3-30b-a3b-instruct-2507",
+            "qwen3-coder-30b", "qwen3-30b-2507", "qwen3-coder-30b-a3b-instruct", "qwen3-30b-a3b-instruct-2507",
             "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit",
             "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"
         ] {
@@ -535,6 +537,7 @@ final class ConnectedAppsTests: XCTestCase {
         for id in [
             "other/model", "qwen/qwen3-30b-a3b-instruct-2507",
             "qwen3-coder-30b-a3b-instruct-extra", "QWEN3-CODER-30B-A3B-INSTRUCT",
+            "qwen3-coder-30b-extra", "QWEN3-CODER-30B", "malibu/qwen3-coder-30b", "qwen3-30b",
             "qwen3-30b-a3b-instruct-2507-extra",
             "mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit",
             "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit-extra"

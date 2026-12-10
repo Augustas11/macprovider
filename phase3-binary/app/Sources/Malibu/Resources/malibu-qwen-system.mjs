@@ -4,11 +4,13 @@ import { createHash } from "node:crypto";
 // Match the entire upstream prefix, not a phrase that could occur in user text.
 const STOCK_LENGTH = 8528;
 const STOCK_SHA256 = "962fbf3cb3ec659c9a5244425ee2e7bb141ad4428f489a630a7738566880dc6a";
-const CODER_ALIAS = "qwen3-coder-30b-a3b-instruct";
-const MODEL_BINDINGS = new Map([
-  [CODER_ALIAS, "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"],
-  ["qwen3-30b-a3b-instruct-2507", "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"],
-]);
+// Each family lists one model's gateway IDs: the clean public ID
+// (MalibuAI/malibu-core#117), the catalog key, and the served MLX artifact.
+const CODER_IDS = ["qwen3-coder-30b", "qwen3-coder-30b-a3b-instruct", "mlx-community/Qwen3-Coder-30B-A3B-Instruct-4bit"];
+const MODEL_FAMILIES = [
+  CODER_IDS,
+  ["qwen3-30b-2507", "qwen3-30b-a3b-instruct-2507", "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"],
+];
 const PROMPT = `You are a coding assistant working in the user's workspace.
 Use the available tools when a task needs information from files, commands, or external sources, or requires changes to the workspace. File contents and command results are unknown until a tool returns them: never invent or simulate them.
 Choose the appropriate declared tool and follow its parameter schema. After a tool returns, use its actual result to decide the next step. If it fails, report the real failure or take an appropriate recovery action.
@@ -51,9 +53,8 @@ When the answer needs no workspace information, answer directly without calling 
 
 function matchesModel(model) {
   if (model?.providerID !== "malibu") return false;
-  for (const [alias, artifact] of MODEL_BINDINGS) {
-    if ((model.id === alias || model.id === artifact) &&
-        (model.api?.id === alias || model.api?.id === artifact)) return true;
+  for (const ids of MODEL_FAMILIES) {
+    if (ids.includes(model.id) && ids.includes(model.api?.id)) return true;
   }
   return false;
 }
@@ -81,7 +82,7 @@ export const MalibuQwenSystem = async ({ client }) => ({
     } catch {
       return;
     }
-    const isCoder = model.id === CODER_ALIAS || model.id === MODEL_BINDINGS.get(CODER_ALIAS);
+    const isCoder = CODER_IDS.includes(model.id);
     output.system[0] = PROMPT + (isCoder ? CODER_EXAMPLE : "") + system.slice(STOCK_LENGTH);
   },
 });
