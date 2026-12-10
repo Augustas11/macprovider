@@ -20,11 +20,11 @@ the laws live.
    (or `make golden-check` for core changes) passes with zero lint violations,
    all formal specs + broken-config checks green, drift lock synced, DB-trace
    conformance green, boundary fuzz seeds green, and seeded-DB E2E green.
-4. **Done means live.** Merge only after `ci-required` and `pr-reviewer` are
-   green and the 4-lane audit is 0 C/H/M (see the `pr-reviewer` gate under
-   Operational Discipline), record any remaining live rollout step in
-   `docs/releases/`, deploy through `scripts/ops/` only, and delete merged
-   worktrees/branches the same day.
+4. **Done means live.** Merge only after the required checks `ci-required`
+   and `pr-reviewer` succeed and the private 4-lane audit is 0 C/H/M (see the
+   merge gate under Operational Discipline), record any remaining live
+   rollout step in `docs/releases/`, deploy through `scripts/ops/` only, and
+   delete merged worktrees/branches the same day.
 5. **Never publish internal information on GitHub** (keys, IPs, private hosts,
    machine names, home paths, supplier/margin/customer/audit details).
 
@@ -89,10 +89,11 @@ scripts/ops/pearl-runtime.sh status        # Pearl runtime train
 
 ## Operational Discipline (Human-Judged)
 
-- **One CI run at a time.** Only the next-to-merge PR runs CI (macOS runner pool is fixed). Cancel out-of-turn runs (`gh run cancel <id>`).
-- **Docs-only changes go straight to `origin/main`** (`docs/` excluding `docs/adrs/`, `AGENTS.md`, `CLAUDE.md`). Code, specs, schemas, workflows, `docs/adrs/`, and `golden/` go through PR review.
+- **One CI run at a time.** Only the next-to-merge PR runs CI (macOS runner pool is fixed). Cancel out-of-turn `CI` workflow runs (`gh run cancel <id>`); never cancel `PR Review Request` or `PR Reviewer` runs.
+- **Every change goes through a PR.** `main` is protected (required checks, no direct pushes, admins included), so docs-only changes also land by PR.
 - **One campaign, one PR.** Check `gh pr list --state open --search "<issue>"` before opening a new PR; freeze green campaign PRs.
-- **Sensitive paths require a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge: `phase4-coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `phase5-gateway/internal/{router,auth,settlement}/`. Store audit write-ups in private `macprovider-internal`.
-- **Automated `pr-reviewer` bot & audit gate:** Post the 4-lane audit summary (Code, Security, Architect, Adversarial = 0 C/H/M) in the PR description or comment, wait for BOTH required CI checks and `pr-reviewer` (`SUCCESS` / `reviewer: ready` label), and check `gh pr view <num> --comments` for any bot findings before merging.
+- **Every PR needs a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge; give sensitive paths the closest scrutiny: `phase4-coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `phase5-gateway/internal/{router,auth,settlement}/`. This repo is public: store audit write-ups only in private `macprovider-internal` and never post audit summaries or findings on GitHub.
+- **Merge gate:** both required checks, `ci-required` and `pr-reviewer`, must be `SUCCESS`, and `gh pr view <num> --comments` must show no unaddressed bot findings. The `pr-reviewer` commit status is the gate; the `reviewer: ready` label is informational. To re-review a commit (false positive, or a `failure`/`error`), run `gh workflow run pr-reviewer.yml -f pr=<num> -f force=true`; evidence for the bot goes in the PR description, since it does not read comments. PRs from authors without write access get an `error` status until a maintainer reads the diff and dispatches a review.
+- **Break-glass (reviewer outage only):** if `pr-reviewer` cannot run (model API down, key out of balance), an admin removes `pr-reviewer` from `main`'s required checks with `gh api`, merges after `ci-required` and the private audit pass, restores the required check immediately, and records the event in `macprovider-internal`.
 - **Hardware / Studio campaigns:** Measure the end-to-end goal metric first; hold a paused Studio window through quick fixes instead of restore-fix-re-pause; speed (>=95% of reference) is part of done for every model port (`docs/runbooks/lab-campaign-loop.md`).
 - **No expiry dates on live features** and **proven changes ship enabled by default**.

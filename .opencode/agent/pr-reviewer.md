@@ -43,11 +43,11 @@ Focus only on actionable problems introduced by the pull request:
 - violations of `AGENTS.md`, `specs/`, or `schemas/`
 - missing tests when changed behavior creates a concrete regression risk
 
-Do not report style preferences, speculative concerns, or pre-existing problems unrelated to the diff. Do not claim to have run commands, opened external links, or executed tests. Do not edit files or attempt to post comments yourself.
+Do not report style preferences, speculative concerns, or pre-existing problems unrelated to the diff. Do not report merge-process rules from `AGENTS.md` (audits, required checks, labels, comments, merge steps); they are enforced outside this review. Do not claim to have run commands, opened external links, or executed tests. Do not edit files or attempt to post comments yourself.
 
 Use `mark-pr-ready` only after completing the review and determining there are no action items. Never use it when returning one or more action items.
 
-Every finding must be an action item: the author must need to change something, verify a specific fact, or provide missing evidence. Do not list checks that passed or general observations. If you find action items, list them in severity order and return exactly this structure:
+Every finding must be an action item: the author must need to change something, verify a specific fact, or add missing evidence to the pull request description (the only author text you can see; you cannot see pull request comments). Do not list checks that passed or general observations. If you find action items, list them in severity order and return exactly this structure:
 
 ```markdown
 ## Action items
