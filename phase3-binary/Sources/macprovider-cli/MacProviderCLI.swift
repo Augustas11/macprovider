@@ -5436,7 +5436,8 @@ struct ServeCommand: AsyncParsableCommand {
             IdlePrewarmLogger.stdout.emit(object)
             guard let event = object["event"] as? String else { return }
             let reason = object["reason"] as? String
-            guard let coordinatorClient else { return }
+            guard let coordinatorClient,
+                  IdlePrewarmer.forwardsToCoordinator(event: event, reason: reason) else { return }
             Task {
                 await coordinatorClient.sendIdlePrewarmEvent(event: event, reason: reason)
             }
@@ -5552,15 +5553,23 @@ struct ServeCommand: AsyncParsableCommand {
         let pauseProvider: @Sendable () async -> ProviderControlCommandResult = {
             await idlePrewarmer?.cancelForOperatorPause()
             let result = await basePauseProvider()
-            if result.accepted { await operatorPauseRelease?.operatorPaused() }
+            if result.accepted {
+                // A tick during the drain (before the fence) may have fired.
+                await idlePrewarmer?.cancelForOperatorPause()
+                await operatorPauseRelease?.operatorPaused()
+            }
             return result
         }
         let resumeProvider: @Sendable () async -> ProviderControlCommandResult = {
-            if let operatorPauseRelease, !(await operatorPauseRelease.operatorResuming()) {
-                // Never reopen routing on a model that failed to reload.
-                return .rejected("model_reload_failed")
+            // Reload and resume in one step, so no pause-time release can
+            // unload the model between them; never reopen routing on a model
+            // that failed to reload.
+            let result: ProviderControlCommandResult
+            if let operatorPauseRelease {
+                result = await operatorPauseRelease.operatorResume(through: baseResumeProvider)
+            } else {
+                result = await baseResumeProvider()
             }
-            let result = await baseResumeProvider()
             if !result.accepted, await providerStatus.operatorPauseFence {
                 // Still paused: release again rather than hold the reloaded weights.
                 await operatorPauseRelease?.operatorPaused()

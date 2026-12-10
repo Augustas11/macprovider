@@ -1086,17 +1086,7 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         let writer = ResponseWriter(context: context)
         let runtime = modelRuntime
         let providerStatus = providerStatus
-        // #2772: Malibu chat polls this while open. Only a local-app or
-        // bearer-authenticated loopback client counts as local use of a
-        // paused provider's model; an anonymous probe never reloads it.
-        let headers = requestHead?.headers ?? HTTPHeaders()
-        let localModelInterest = Self.requestOrigin(
-                headers: headers, settlementMetadata: nil,
-                peerIsLoopback: Self.isLoopbackPeer(context.remoteAddress), localAPIKey: localAPIKey) == .local
-            && (try? Self.validateLoopbackHostHeader(headers)) != nil
-            && (try? Self.validateBrowserRequestHeaders(headers)) != nil
         Task {
-            if localModelInterest { await providerStatus.noteLocalModelInterest() }
             let responses = await runtime.localResponsesCapabilities()
             let utilities = await runtime.localTokenUtilityCapabilities()
             let localUsage = await providerStatus.currentLocalUsage()
@@ -1341,7 +1331,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
                     compatibilitySetManifest: compatibilitySetManifest,
                     localImageStatus: await images?.status(),
                     warmModels: warmModels?.views.value,
-                    engineRuntimeSnapshot: engineRuntimeSnapshot
+                    engineRuntimeSnapshot: engineRuntimeSnapshot,
+                    modelReleasedForOperatorPause: await (modelRuntime as? ModelRuntime)?.isReleasedForOperatorPause ?? false
                 )
             )
         }
@@ -3723,7 +3714,8 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
         compatibilitySetManifest: CompatibilitySetManifest? = nil,
         localImageStatus: [String: Any]? = nil,
         warmModels: [WarmModelMemberView]? = nil,
-        engineRuntimeSnapshot: EngineRuntimeSnapshot? = nil
+        engineRuntimeSnapshot: EngineRuntimeSnapshot? = nil,
+        modelReleasedForOperatorPause: Bool = false
     ) -> [String: Any] {
         let observedAt = Date()
         let observationID = UUID().uuidString.lowercased()
@@ -3793,6 +3785,9 @@ final class RouterHandler: ChannelInboundHandler, @unchecked Sendable {
             "status": snapshot.status.rawValue,
             "model": effectiveModelID ?? NSNull(),
             "model_loaded": effectiveModelLoaded,
+            // #2772: the weights were released for an operator pause; the
+            // first local request reloads them.
+            "model_released_for_operator_pause": modelReleasedForOperatorPause,
             "verification_tier": CoordinatorClient.verificationTier(runtimeSource: snapshot.coordinatorRuntimeSource),
             "probed_capabilities": effectiveModelLoaded
                 ? (CapabilityProbeEvaluator.evaluateLoadedRuntime(

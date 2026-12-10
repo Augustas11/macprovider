@@ -58,7 +58,9 @@ struct ChatCapability: Equatable, Sendable {
         guard let responses = cap["responses"] as? [String: Any],
               responses["available"] as? Bool == true,
               let model = responses["model"] as? String, !model.isEmpty,
-              state["model_loaded"] as? Bool == true,
+              // #2772: a paused provider that released its weights reloads
+              // them on the first local request, so chat stays available.
+              state["model_loaded"] as? Bool == true || state["model_released_for_operator_pause"] as? Bool == true,
               state["model"] as? String == model
         else { throw ChatFailure.unavailable }
         let modes = responses["tool_choice_modes"] as? [String] ?? []
@@ -310,11 +312,7 @@ final class LocalChatTransport: ChatTransport {
         return try ChatCapability.parse(capabilities: capabilities, status: status)
     }
     private func json(at url: URL) async throws -> Data {
-        var request = URLRequest(url: url)
-        // #2772: marks discovery as local use, so a paused provider reloads
-        // the model it released for this chat.
-        request.setValue("local-app", forHTTPHeaderField: Self.originHeader)
-        let (bytes, response) = try await session.bytes(for: request, delegate: redirect)
+        let (bytes, response) = try await session.bytes(for: URLRequest(url: url), delegate: redirect)
         try check(response)
         var data = Data()
         for try await byte in bytes {

@@ -213,22 +213,13 @@ enum InstalledProviderMonitor {
         responseTimeout: TimeInterval = 1.0,
         support: ControlServiceStatusSupport = .shared
     ) async -> ControlServiceStatusReply? {
-        guard let daemon = support.daemonToQuery(socketPath: socketPath) else { return nil }
-        do {
-            let frame = try await ControlSocketClient.request(
-                .serviceStatusRequest,
-                socketPath: socketPath,
-                connectTimeout: connectTimeout,
-                responseTimeout: responseTimeout
-            )
-            guard case let .serviceStatusResponse(reply) = frame else { return nil }
-            return reply
-        } catch ControlSocketClientRequestError.closed {
-            support.recordRejected(socketPath: socketPath, daemon: daemon)
-            return nil
-        } catch {
-            return nil
-        }
+        // Runs the synchronous exchange off the caller's actor so only a clean
+        // close with no reply bytes counts as a rejection; a reset, framing
+        // error or undecodable reply never marks the daemon.
+        let timeout = connectTimeout + responseTimeout
+        return await Task.detached {
+            serviceStatusViaControlSocket(socketPath: socketPath, timeout: timeout, support: support)
+        }.value
     }
 
     /// Resolves live provider & engine PIDs off `@MainActor` using authenticated

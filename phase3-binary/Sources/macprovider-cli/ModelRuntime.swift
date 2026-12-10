@@ -6958,7 +6958,8 @@ maxTokens: 1,
         finalizeMLXCacheLimitAfterSwap(nil, nativeLoad: testLoader == nil)
         await conversationCache.purgeAllHot()
         await SharedModelMemoryBudget.shared.unregister(memberID: memoryBudgetMemberID)
-        await providerStatus?.markLanguageUnloadedForCreativeHold()
+        await providerStatus?.markLanguageUnloadedForCreativeHold(
+            reason: operatorPauseReleased ? "operator_paused_model_released" : "local_creative_hold")
         state = .ready
         targetModelID = nil
     }
@@ -7036,15 +7037,24 @@ maxTokens: 1,
         if !creativeRestore {
             await resolveLateSwitchTargetIfNeeded(targetModelID, carriesServeKnobs: adoptionKnobs != nil)
         }
+        guard warmSwapEnabled || creativeRestore else { throw WarmSwapDisabledError() }
         if !creativeRestore, operatorPauseReleased || operatorPauseRestoreTask != nil {
             // #2772: a switch while paused starts from the served model, so
             // reload the weights the pause released through the verified path.
-            try await restoreAfterOperatorPause()
+            // A reload that fails gives up the release, so a switch is always
+            // a way out of a pause whose model can no longer be reloaded.
+            do {
+                try await restoreAfterOperatorPause()
+            } catch {
+                if operatorPauseReleased, operatorPauseRestoreTask == nil {
+                    await abandonLocalCreativeHold()
+                    operatorPauseReleased = false
+                }
+            }
         }
         guard creativeRestoreTarget == nil || creativeRestore else {
             throw APIError(status: 409, message: "A local creative hold owns the language model.", code: "local_creative_hold")
         }
-        guard warmSwapEnabled || creativeRestore else { throw WarmSwapDisabledError() }
         pruneAdoptionTransactions(now: now)
         if let reservationID = preparedAdoptionReservationID {
             guard reservationID == adoptionTransactionID else {
@@ -9712,6 +9722,15 @@ maxTokens: 1,
 
 
     func localResponsesCapabilities() async -> LocalResponsesCapabilities {
+        if operatorPauseReleased, let target = creativeRestoreTarget {
+            // #2772: released for an operator pause; the first local request
+            // reloads this same model, so local clients keep seeing it.
+            return .loaded(model: target, modelHash: currentModelHash,
+                           generation: selfCheckGeneration, runtime: "mlx_cache",
+                           toolSelectionModelID: Self.toolSelectionModelID(
+                               loadedModelID: target, configuredModelID: modelID,
+                               catalogModelIDAlias: catalogModelIDAlias))
+        }
         guard state == .ready else { return .unavailable }
         let snapshot = requestStartSnapshot()
         guard snapshot.state == .ready, snapshot.container != nil, let model = snapshot.modelID else {

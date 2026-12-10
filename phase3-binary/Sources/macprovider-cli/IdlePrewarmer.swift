@@ -221,6 +221,14 @@ actor IdlePrewarmer {
         ])
     }
 
+    /// #2772 skip reasons and the pause cancellation are local diagnostics;
+    /// the coordinator's `idle_prewarm_event` schema does not carry them.
+    static func forwardsToCoordinator(event: String, reason: String?) -> Bool {
+        if event == "idle_prewarm_cancelled_by_operator_pause" { return false }
+        if let reason, ["operator_paused", "memory_pressure"].contains(reason) { return false }
+        return true
+    }
+
     static func memoryPressureBlocksPrewarm(_ pressure: ProviderMemoryPressure) -> Bool {
         switch pressure {
         case .normal: false

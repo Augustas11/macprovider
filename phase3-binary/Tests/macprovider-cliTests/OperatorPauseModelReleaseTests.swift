@@ -1,4 +1,5 @@
 import Foundation
+import MacProviderCore
 import XCTest
 @testable import MacProviderCLILib
 
@@ -144,6 +145,40 @@ final class OperatorPauseModelReleaseTests: XCTestCase {
         XCTAssertEqual(releases, 3, "an unreleasable model must not be retried every poll")
     }
 
+    func testBusyRuntimeDoesNotUseUpReleaseAttempts() async throws {
+        // A pause during a model switch: the runtime is busy, not failing.
+        let fixture = await Fixture(idleReleaseSeconds: 0, busyReleases: 5)
+        await fixture.controller.operatorPaused()
+        for _ in 0..<5 {
+            await fixture.controller.idleReleaseTickForTest()
+        }
+        let released = await fixture.runtime.isReleasedForOperatorPause
+        XCTAssertTrue(released, "the release goes through once the switch ends")
+    }
+
+    func testResumeThroughRunsBaseOnlyAfterAReload() async throws {
+        let failing = await Fixture(restoreFailures: 5)
+        await failing.controller.operatorPaused()
+        let baseCalls = Counter()
+        let refused = await failing.controller.operatorResume(through: {
+            baseCalls.increment()
+            return .accepted
+        })
+        XCTAssertEqual(refused, .rejected("model_reload_failed"))
+        XCTAssertEqual(baseCalls.value, 0, "routing must not reopen on an unloaded model")
+
+        let fixture = await Fixture()
+        await fixture.controller.operatorPaused()
+        let resumed = await fixture.controller.operatorResume(through: {
+            baseCalls.increment()
+            return .accepted
+        })
+        let loaded = await fixture.runtime.isLoaded
+        XCTAssertEqual(resumed, .accepted)
+        XCTAssertEqual(baseCalls.value, 1)
+        XCTAssertTrue(loaded)
+    }
+
     func testRestoreTargetTakenOverElsewhereIsForgotten() async throws {
         let fixture = await Fixture(idleReleaseSeconds: 0)
         await fixture.controller.operatorPaused()
@@ -187,57 +222,6 @@ final class OperatorPauseModelReleaseTests: XCTestCase {
         _ = await status.beginLocalRequest(LocalPreemptionLease())
 
         XCTAssertEqual(calls.value, 0)
-    }
-
-    func testLocalModelInterestStartsReloadOnlyWhilePausedAndReleased() async throws {
-        let status = makeStatus()
-        let calls = Counter()
-        await status.setOperatorPauseLocalReloadHandler { calls.increment() }
-
-        await status.noteLocalModelInterest()
-        await status.setOperatorPauseFence(true)
-        await status.noteLocalModelInterest()
-        try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertEqual(calls.value, 0, "a loaded model needs no reload")
-
-        await status.markLanguageUnloadedForCreativeHold(reason: "operator_paused_model_released")
-        await status.noteLocalModelInterest()
-        let deadline = Date().addingTimeInterval(2)
-        while calls.value == 0, Date() < deadline {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        XCTAssertEqual(calls.value, 1)
-    }
-
-    func testLocalModelInterestCoalescesReloads() async throws {
-        let status = makeStatus()
-        await status.setOperatorPauseFence(true)
-        await status.markLanguageUnloadedForCreativeHold(reason: "operator_paused_model_released")
-        let calls = Counter()
-        let gate = Gate()
-        await status.setOperatorPauseLocalReloadHandler {
-            calls.increment()
-            await gate.wait()
-        }
-        for _ in 0..<5 { await status.noteLocalModelInterest() }
-        let deadline = Date().addingTimeInterval(2)
-        while calls.value == 0, Date() < deadline {
-            try await Task.sleep(nanoseconds: 5_000_000)
-        }
-        try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertEqual(calls.value, 1, "polling must not stack reloads")
-        await gate.open()
-    }
-
-    func testLocalModelInterestCountsAsActivityWhilePaused() async throws {
-        let status = makeStatus()
-        await status.setOperatorPauseFence(true)
-        let future = Date().addingTimeInterval(600)
-        let before = await status.secondsSinceLastActivityOrPrewarm(now: future)
-        try await Task.sleep(nanoseconds: 20_000_000)
-        await status.noteLocalModelInterest()
-        let after = await status.secondsSinceLastActivityOrPrewarm(now: future)
-        XCTAssertLessThan(after, before)
     }
 
     func testPauseReleaseFenceRequiresIdleAndClosesLocalAdmission() async throws {
@@ -290,8 +274,10 @@ private struct Fixture {
     let controller: OperatorPauseModelRelease
     let events: PauseEventCapture
 
-    init(idleReleaseSeconds: Double = 300, restoreFailures: Int = 0, releaseFailures: Int = 0) async {
-        let runtime = FakePauseRuntime(restoreFailures: restoreFailures, releaseFailures: releaseFailures)
+    init(idleReleaseSeconds: Double = 300, restoreFailures: Int = 0, releaseFailures: Int = 0,
+         busyReleases: Int = 0) async {
+        let runtime = FakePauseRuntime(restoreFailures: restoreFailures, releaseFailures: releaseFailures,
+                                       busyReleases: busyReleases)
         let status = makeStatus()
         await status.setOperatorPauseFence(true)
         let events = PauseEventCapture()
@@ -317,12 +303,14 @@ private actor FakePauseRuntime: OperatorPauseReleasableRuntime {
     private var released = false
     private var restoreFailures: Int
     private var releaseFailures: Int
+    private var busyReleases: Int
     private(set) var releaseCount = 0
     private(set) var restoreCount = 0
 
-    init(restoreFailures: Int, releaseFailures: Int) {
+    init(restoreFailures: Int, releaseFailures: Int, busyReleases: Int = 0) {
         self.restoreFailures = restoreFailures
         self.releaseFailures = releaseFailures
+        self.busyReleases = busyReleases
     }
 
     var isReleasedForOperatorPause: Bool { released }
@@ -331,6 +319,10 @@ private actor FakePauseRuntime: OperatorPauseReleasableRuntime {
     func releaseForOperatorPause() async throws -> Bool {
         guard loaded, !released else { return false }
         releaseCount += 1
+        if busyReleases > 0 {
+            busyReleases -= 1
+            throw APIError(status: 409, message: "busy", code: "local_creative_hold_unavailable")
+        }
         if releaseFailures > 0 {
             releaseFailures -= 1
             throw FakeRuntimeError.failed
@@ -394,20 +386,6 @@ private final class Counter: @unchecked Sendable {
         lock.lock()
         count += 1
         lock.unlock()
-    }
-}
-
-private actor Gate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { waiters.append($0) }
-    }
-    func open() {
-        isOpen = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
     }
 }
 

@@ -327,7 +327,7 @@ final class IPCDecouple2735Tests: XCTestCase {
             requests.append(String(describing: frame))
             return nil
         }
-        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
+        XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, timeout: 2, support: support))
         XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
         let asyncStatus = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync(
             socketPath: socketURL.path, support: support)
@@ -358,7 +358,8 @@ final class IPCDecouple2735Tests: XCTestCase {
         }
         defer { oldDaemon.stop() }
 
-        let first = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync(socketPath: socketURL.path, support: support)
+        let first = await InstalledProviderMonitor.serviceStatusViaControlSocketAsync(
+            socketPath: socketURL.path, connectTimeout: 1, responseTimeout: 1, support: support)
         XCTAssertNil(first)
         XCTAssertNil(InstalledProviderMonitor.serviceStatusViaControlSocket(socketPath: socketURL.path, support: support))
         XCTAssertEqual(requests.snapshot().count, 1)

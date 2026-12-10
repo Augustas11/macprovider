@@ -22,10 +22,10 @@ final class ConnectedAppsTests: XCTestCase {
     func testOpenCodeUsesServedContextAndBoundedOutputInsteadOfClientDefault() throws {
         for (context, declaredOutput, expectedOutput) in [
             (8192, nil as Int?, ConnectedAppConfiguration.fallbackOutputTokens),
-            (512, nil, 512),
+            (512, nil, 256),
             (8192, 256, 256),
-            (8192, 32768, 8192),
-            (8192, 0, ConnectedAppConfiguration.fallbackOutputTokens),
+            (8192, 32768, 4096),
+            (32768, 0, ConnectedAppConfiguration.fallbackOutputTokens),
             // #2769: the advertised output limit flows through, no 1024 clamp.
             (131072, 16384, 16384),
             (262144, 131072, 131072)
@@ -434,9 +434,9 @@ final class ConnectedAppsTests: XCTestCase {
     func testCrushPassesAdvertisedOutputBoundedByContext() throws {
         for (context, declaredOutput, expectedOutput) in [
             (131072, 65536 as Int?, 65536),
-            (16384, 32768, 16384),
+            (16384, 32768, 8192),
             (32768, nil, ConnectedAppConfiguration.fallbackOutputTokens),
-            (2048, nil, 2048)
+            (2048, nil, 1024)
         ] {
             let selected = ConnectedModel(id: "actual-gateway-model", contextWindow: context, maxOutputTokens: declaredOutput)
             let text = String(decoding: try ConnectedAppConfiguration.configuration(app: .crush, model: selected, original: nil),

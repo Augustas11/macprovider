@@ -1,4 +1,5 @@
 import Foundation
+import MacProviderCore
 
 /// The runtime side of #2772: unload the served language model for an
 /// operator pause and reload it through the verified restoration path.
@@ -76,7 +77,22 @@ actor OperatorPauseModelRelease {
     /// keeps the release so a later resume or local request retries.
     @discardableResult
     func operatorResuming() async -> Bool {
-        await serialized { await $0.restore(trigger: "operator_resumed") }
+        await serialized { await $0.restoreForResume() }
+    }
+
+    /// Restores, then runs `base` (the resume that clears the pause fence) in
+    /// the same serialized step, so no release can start in between.
+    func operatorResume(
+        through base: @escaping @Sendable () async -> ProviderControlCommandResult
+    ) async -> ProviderControlCommandResult {
+        await serialized { controller in
+            guard await controller.restoreForResume() else { return .rejected("model_reload_failed") }
+            return await base()
+        }
+    }
+
+    private func restoreForResume() async -> Bool {
+        await restore(trigger: "operator_resumed")
         if let pinned = releasedRuntime, await pinned.isReleasedForOperatorPause {
             return false
         }
@@ -104,14 +120,17 @@ actor OperatorPauseModelRelease {
 
     // MARK: - Private
 
-    private func serialized(_ body: @escaping @Sendable (OperatorPauseModelRelease) async -> Void) async {
+    @discardableResult
+    private func serialized<T: Sendable>(
+        _ body: @escaping @Sendable (OperatorPauseModelRelease) async -> T
+    ) async -> T {
         let previous = tail
-        let task = Task { [self] in
+        let task = Task { [self] () -> T in
             await previous?.value
-            await body(self)
+            return await body(self)
         }
-        tail = task
-        await task.value
+        tail = Task { _ = await task.value }
+        return await task.value
     }
 
     private func releaseIfStillPaused(trigger: String) async {
@@ -123,6 +142,10 @@ actor OperatorPauseModelRelease {
             releasePending = true
             return
         }
+        guard paused else {
+            await providerStatus.endOperatorPauseModelRelease()
+            return
+        }
         do {
             let released = try await runtime.releaseForOperatorPause()
             await providerStatus.endOperatorPauseModelRelease()
@@ -132,6 +155,10 @@ actor OperatorPauseModelRelease {
                 releasedRuntime = runtime
                 log(["event": "operator_pause_model_released", "trigger": trigger])
             }
+        } catch let error as APIError where error.code == "local_creative_hold_unavailable" {
+            // Busy switching or draining: not a failure, retry when idle.
+            await providerStatus.endOperatorPauseModelRelease()
+            releasePending = true
         } catch {
             await providerStatus.endOperatorPauseModelRelease()
             // Retry from the idle loop a bounded number of times, so a model

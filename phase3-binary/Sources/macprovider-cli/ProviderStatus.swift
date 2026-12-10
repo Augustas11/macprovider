@@ -730,6 +730,9 @@ actor ProviderStatus {
     /// Closed by a process-exit or update drain until the provider is reset
     /// to ready; an operator pause never closes it.
     private var localAdmissionClosed = false
+    /// A process-exit or update drain closed local admission (#2772: an
+    /// operator-pause release ending must not reopen it).
+    private var preemptingDrainClosedAdmission = false
     private var nativeMTPAdmissionPending: NativeMTPAdmissionPendingStatus?
     /// SPEC-048-R013: set while the provider waits to restart for a new
     /// native-MTP admission. No path may publish `ready` or `busy` or reopen
@@ -1730,7 +1733,7 @@ actor ProviderStatus {
     func endOperatorPauseModelRelease() {
         guard operatorPauseReleaseFence else { return }
         operatorPauseReleaseFence = false
-        localAdmissionClosed = restartDrainFence
+        localAdmissionClosed = restartDrainFence || preemptingDrainClosedAdmission
         wakeLocalCapacityWaiters()
     }
 
@@ -1738,6 +1741,7 @@ actor ProviderStatus {
     /// not end the process.
     func reopenLocalAdmission() {
         guard !restartDrainFence else { return }
+        preemptingDrainClosedAdmission = false
         localAdmissionClosed = false
     }
 
@@ -1748,13 +1752,17 @@ actor ProviderStatus {
         let deadline = Date().addingTimeInterval(TimeInterval(max(0, timeoutSeconds)))
         if preemptingLocal {
             localAdmissionClosed = true
+            preemptingDrainClosedAdmission = true
             localLeases.forEach { $0.preempt() }
             wakeLocalCapacityWaiters()
         }
         while requestsInFlight > 0 || externalRequestsInFlight > 0 || (preemptingLocal && (!localLeases.isEmpty || localQueuedCount > 0)) {
             if Date() >= deadline || (cancellationAware && Task.isCancelled) {
                 // A drain that timed out leaves the provider serving.
-                if preemptingLocal { localAdmissionClosed = restartDrainFence }
+                if preemptingLocal {
+                    preemptingDrainClosedAdmission = false
+                    localAdmissionClosed = restartDrainFence || operatorPauseReleaseFence
+                }
                 return false
             }
             try? await Task.sleep(nanoseconds: 100_000_000)
@@ -2002,29 +2010,6 @@ actor ProviderStatus {
 
     func setOperatorPauseLocalReloadHandler(_ handler: (@Sendable () async -> Void)?) {
         operatorPauseLocalReloadHandler = handler
-    }
-
-    /// #2772: a local client discovering the model (Malibu chat polls
-    /// `/v1/capabilities` while open) is local use of a paused provider. It
-    /// keeps a loaded model from the idle release, and starts reloading a
-    /// released one without holding the discovery response.
-    func noteLocalModelInterest() {
-        guard operatorPauseFence, !localCreativeHold else { return }
-        lastActivityAt = Date()
-        guard !modelLoaded || operatorPauseReleaseFence, !operatorPauseInterestReloadRunning,
-              let reload = operatorPauseLocalReloadHandler else { return }
-        // One reload at a time, however often clients poll.
-        operatorPauseInterestReloadRunning = true
-        Task { [weak self] in
-            await reload()
-            await self?.finishOperatorPauseInterestReload()
-        }
-    }
-
-    private var operatorPauseInterestReloadRunning = false
-
-    private func finishOperatorPauseInterestReload() {
-        operatorPauseInterestReloadRunning = false
     }
 
     /// Host memory pressure as the kernel last reported it.

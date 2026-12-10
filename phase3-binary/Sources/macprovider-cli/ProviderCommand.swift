@@ -357,6 +357,9 @@ struct ProviderVerifier {
         let state = status["status"] as? String ?? "<unknown>"
         let model = status["model"] as? String
         guard status["model_loaded"] as? Bool == true, let model else {
+            if Self.loadedAndOperatorPaused(status) {
+                return .init(layer: .local, state: .fail, reason: Self.operatorPausedReason)
+            }
             return .init(layer: .local, state: .fail, reason: "model not loaded (status \(state))")
         }
         guard ["ready", "busy"].contains(state) else {
@@ -393,10 +396,12 @@ struct ProviderVerifier {
         (status["lifecycle"] as? [String: Any])?["state"] as? String == ProviderLifecycleState.pausedByOperator.rawValue
     }
 
-    /// A paused serve keeps its model loaded; one that is not loaded is a
-    /// local fault whatever its lifecycle record says.
+    /// A paused serve keeps its model loaded, or released it for the pause
+    /// (#2772) and reloads it on demand; any other unloaded serve is a local
+    /// fault whatever its lifecycle record says.
     private static func loadedAndOperatorPaused(_ status: [String: Any]) -> Bool {
-        status["model_loaded"] as? Bool == true && operatorPaused(status)
+        (status["model_loaded"] as? Bool == true || status["model_released_for_operator_pause"] as? Bool == true)
+            && operatorPaused(status)
     }
 
     private static func networkLayer(_ status: [String: Any]) -> (ProviderVerifyReport.LayerResult, catalogMaterialMissing: Bool) {

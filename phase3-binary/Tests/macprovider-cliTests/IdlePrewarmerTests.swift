@@ -329,6 +329,15 @@ final class IdlePrewarmerTests: XCTestCase {
         XCTAssertEqual(during.slotsFree, before.slotsFree)
         XCTAssertEqual(after.slotsFree, before.slotsFree)
     }
+
+    func testPauseAndPressureTelemetryStaysLocal() {
+        // #2772: the coordinator's idle_prewarm_event schema predates these.
+        XCTAssertFalse(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_skipped", reason: "operator_paused"))
+        XCTAssertFalse(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_skipped", reason: "memory_pressure"))
+        XCTAssertFalse(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_cancelled_by_operator_pause", reason: nil))
+        XCTAssertTrue(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_skipped", reason: "busy"))
+        XCTAssertTrue(IdlePrewarmer.forwardsToCoordinator(event: "idle_prewarm_fired", reason: nil))
+    }
 }
 
 private struct Fixture {

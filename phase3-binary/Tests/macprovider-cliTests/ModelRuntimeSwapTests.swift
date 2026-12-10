@@ -2889,6 +2889,22 @@ final class ModelRuntimeSwapTests: XCTestCase {
         XCTAssertFalse(restoredAgain, "nothing left to restore")
     }
 
+    func testReleasedModelStaysDiscoverableForLocalClients() async throws {
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true)
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        _ = try await runtime.releaseForOperatorPause()
+
+        let capabilities = await runtime.localResponsesCapabilities()
+        XCTAssertTrue(capabilities.available)
+        XCTAssertEqual(capabilities.model, "model-b")
+
+        let providerStatus = ProviderStatus(modelID: "model-b", modelLoaded: false,
+                                            capacity: ProviderCapacity(maxContextOverride: nil, maxConcurrencyOverride: 1))
+        let status = RouterHandler.statusResponse(
+            await providerStatus.snapshot(), providerID: nil, coordinatorURL: nil, modelReleasedForOperatorPause: true)
+        XCTAssertEqual(status["model_released_for_operator_pause"] as? Bool, true)
+    }
+
     func testConcurrentOperatorPauseRestoresShareOneReload() async throws {
         let loads = LoadCounter()
         let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true, loader: { target in
@@ -2964,6 +2980,21 @@ final class ModelRuntimeSwapTests: XCTestCase {
         XCTAssertTrue(releasedFlag, "a later local request, resume or switch retries the reload")
         let snapshot = await runtime.currentSnapshot()
         XCTAssertNil(snapshot.modelID)
+    }
+
+    func testSwitchIsAWayOutWhenThePausedModelCannotBeReloaded() async throws {
+        // The released model's reload fails; a switch to another model gives
+        // up the release and loads the new target.
+        let runtime = makeRuntime(modelID: "model-a", warmSwapEnabled: true) { target in
+            if target == "model-a" { throw TestError.loadFailed }
+            return (target, nil)
+        }
+        _ = try await runtime.releaseForOperatorPause()
+        try await runtime.beginSwap(targetModelID: "model-b").value
+        let released = await runtime.isReleasedForOperatorPause
+        let snapshot = await runtime.currentSnapshot()
+        XCTAssertFalse(released)
+        XCTAssertEqual(snapshot.modelID, "model-b")
     }
 
     private func makeRuntime(

@@ -157,7 +157,7 @@ enum ConnectedAppConfiguration {
             """.utf8)
         case .openCode:
             guard let context = model.contextWindow, context > 0 else { throw ConnectedAppsError.unavailableMetadata }
-            // The gateway's advertised output limit, bounded by the served context (#2769).
+            // The gateway's advertised output limit, leaving prompt room (#2769).
             let output = outputBudget(context: context, model: model)
             var root: [String: Any] = [:]
             if let original, !original.isEmpty {
@@ -213,7 +213,7 @@ enum ConnectedAppConfiguration {
         case .crush:
             guard original == nil || original?.isEmpty == true else { throw ConnectedAppsError.invalidConfiguration }
             guard let context = model.contextWindow, context > 0 else { throw ConnectedAppsError.unavailableMetadata }
-            // The gateway's advertised output limit, bounded by the served context (#2769).
+            // The gateway's advertised output limit, leaving prompt room (#2769).
             let output = outputBudget(context: context, model: model)
             return Data("""
             provider add malibu --type openai-compat --base-url \(shell(base)) --api-key "$MALIBU_API_KEY"
@@ -227,11 +227,12 @@ enum ConnectedAppConfiguration {
     /// Output budget used when the gateway does not advertise `max_output_tokens`.
     static let fallbackOutputTokens = 4096
 
-    /// #2769: pass the gateway's `max_output_tokens` through, bounded only by
-    /// the served context; without one, a conservative fallback.
+    /// #2769: pass the gateway's `max_output_tokens` through; without one, a
+    /// conservative fallback. Clients reserve the output budget out of the
+    /// context, so it never takes more than half and the prompt keeps room.
     static func outputBudget(context: Int, model: ConnectedModel) -> Int {
         let declared = model.maxOutputTokens.flatMap { $0 > 0 ? $0 : nil } ?? fallbackOutputTokens
-        return max(1, min(context, declared))
+        return max(1, min(context / 2, declared))
     }
 
     /// Schema verified against Codex CLI 0.163.0. Context is gateway metadata;
