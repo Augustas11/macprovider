@@ -97,6 +97,15 @@ enum ConnectedAppConfiguration {
     static let crushProjectConfigWarning = "Crush also loads configuration from the directory you launch it in (for example ./.crushrc) and has no switch to ignore it. A repository's Crush configuration can redirect requests or read its local endpoint token. Launch Crush only in repositories you trust."
     static let cursorDisclosure = "BYOK covers supported chat models; Tab uses Cursor models. Verify custom endpoint support in your installed Cursor version."
     static let cursorSetup = "Open Cursor Settings → Models → API Keys. Start the private endpoint here, then paste its local endpoint token under OpenAI and enable Use OpenAI API Key. Enable Override OpenAI Base URL and enter http://127.0.0.1:11435/v1. Add the exact gateway model ID shown here, then select it in a new chat. Malibu does not edit Cursor's settings. To undo setup, remove the local token and custom model and turn off the base URL override."
+    static let piProviderPackage = "@malibu-ai/pi-provider"
+    static let piInstallCommand = "pi install npm:@malibu-ai/pi-provider"
+    static let piLoginCommand = "/login malibu"
+    static let piProviderSummary = "Install the official @malibu-ai/pi-provider package to connect pi directly to Malibu Network (https://api.malibu.tech/v1) with live 36-model catalog sync and a live TEE: Intel TDX footer indicator on attested TEE routes."
+    static let piProviderDocsURL = URL(string: "https://malibu.tech/docs/guides/pi-provider")!
+    static let piProviderPackageURL = URL(string: "https://www.npmjs.com/package/@malibu-ai/pi-provider")!
+    static let piModelsURL = URL(string: "https://malibu.tech/models")!
+    static let piVerifyURL = URL(string: "https://malibu.tech/verify/")!
+    static let piConsoleKeysURL = URL(string: "https://malibu.tech/console/keys/")!
     static let openCodeToolDisclosure = "For Qwen3 Coder 30B A3B Instruct and Qwen3 30B A3B Instruct 2507, launch with OpenCode 1.17.9 and Malibu's managed profile for model-scoped sampling and tool instructions. Custom agent prompts are preserved. Check the session's actual tool activity before relying on file access or edits. Managed-profile checks do not verify production gateway tool use."
     private static let openCodeQwenModelIDs: Set<String> = [
         "qwen3-coder-30b-a3b-instruct", "qwen3-30b-a3b-instruct-2507",
