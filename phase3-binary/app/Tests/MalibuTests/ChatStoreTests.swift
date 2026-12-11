@@ -404,7 +404,7 @@ final class ChatStoreTests: XCTestCase {
         let store = ChatStore(transport: transport, historyStore: history)
         await store.refresh(port: 9042)
         store.openConversation(id)
-        XCTAssertEqual(store.notice, "This chat used old-model. Replies now come from fixture.")
+        XCTAssertEqual(store.notice, "This chat used Old Model. Replies now come from Fixture.")
         try await answer(store, transport, "New question", "New answer")
         let request = try XCTUnwrap(try JSONSerialization.jsonObject(with: transport.bodies.last!) as? [String: Any])
         XCTAssertEqual(request["model"] as? String, "fixture")
