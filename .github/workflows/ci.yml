@@ -147,14 +147,14 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Go for the Tier-2 signature verifier
-        if: ${{ steps.gate.outputs.run == 'true' && matrix.shard != 'ops' && matrix.shard != 'deploy' }}
+        if: ${{ steps.gate.outputs.run == 'true' && matrix.shard != 'deploy' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.11'
           cache: false
 
       - name: Seal the Tier-2 verifier toolchain
-        if: ${{ steps.gate.outputs.run == 'true' && matrix.shard != 'ops' && matrix.shard != 'deploy' }}
+        if: ${{ steps.gate.outputs.run == 'true' && matrix.shard != 'deploy' }}
         shell: bash
         run: |
           set -euo pipefail
