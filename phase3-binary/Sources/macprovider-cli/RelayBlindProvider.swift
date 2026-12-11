@@ -13,6 +13,7 @@ enum RelayBlindProviderError: Error, Equatable, CustomStringConvertible {
     case journalUnavailable
     case providerUnsupported
     case unsupportedSamplingPenalty
+    case unsupportedSamplingParameter
     case committedFailed
 
     var code: String {
@@ -25,6 +26,7 @@ enum RelayBlindProviderError: Error, Equatable, CustomStringConvertible {
         case .executionAlreadyClaimed: return "relay_blind_replay"
         case .journalUnavailable: return "relay_blind_committed_failed"
         case .unsupportedSamplingPenalty: return "unsupported_sampling_penalty"
+        case .unsupportedSamplingParameter: return "unsupported_sampling_parameter"
         case .committedFailed: return "relay_blind_committed_failed"
         }
     }

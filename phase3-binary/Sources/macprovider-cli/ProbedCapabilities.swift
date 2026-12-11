@@ -81,13 +81,15 @@ enum CapabilityProbeEvaluator {
             return nil
         }
         // Native MLX runtimes enforce json_object and json_schema via
-        // JSONSchemaValidator and support logprobs via ChatCompletionRequest.
+        // JSONSchemaValidator. They do not compute or return logprobs, so they
+        // must not advertise it: the coordinator then refuses `logprobs: true`
+        // instead of routing it here and billing an answer without logprobs.
         return buildReport(
             modelID: wireModelID,
             supportsTools: supportsTools,
             supportsJSONObject: true,
             supportsJSONSchema: true,
-            supportsLogprobs: true,
+            supportsLogprobs: false,
             supportsReasoning: templateSupportsThinkingToggle,
             probedAtUnix: probedAtUnix
         )

@@ -2035,6 +2035,7 @@ actor OpenAICompatibleLoopbackRuntime: ModelRuntimeServing {
             ("tools", ModelRuntime.hasEnabledTools(source.tools) ? source.tools : nil),
             ("tool_choice", ModelRuntime.hasEnabledTools(source.tools) ? source.toolChoice : nil),
             ("logit_bias", source.logitBias),
+            ("min_p", source.minP),
         ]
         for (key, value) in passthrough {
             if let value, value != .null {
