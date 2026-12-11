@@ -21,6 +21,8 @@ enum ConnectedAPI: String, Codable { case responses = "Responses", chatCompletio
 
 struct ConnectedModel: Identifiable, Equatable {
     let id: String
+    /// Optional human-readable display name published by the gateway (`display_name`).
+    let displayName: String?
     let contextWindow: Int?
     let maxOutputTokens: Int?
     /// The gateway's `capabilities.tools` for this model (#2107); false when
@@ -31,8 +33,13 @@ struct ConnectedModel: Identifiable, Equatable {
     /// True when the gateway advertises `capabilities.vision`.
     let supportsVision: Bool
 
+    var humanReadableName: String {
+        ModelDisplayName.format(id, explicitDisplayName: displayName)
+    }
+
     init(
         id: String,
+        displayName: String? = nil,
         contextWindow: Int?,
         maxOutputTokens: Int?,
         supportsTools: Bool = false,
@@ -40,6 +47,7 @@ struct ConnectedModel: Identifiable, Equatable {
         supportsVision: Bool = false
     ) {
         self.id = id
+        self.displayName = displayName
         self.contextWindow = contextWindow
         self.maxOutputTokens = maxOutputTokens
         self.supportsTools = supportsTools

@@ -1221,10 +1221,15 @@ final class ChatStore: ObservableObject {
         }
         return line
     }
+    private func displayName(for modelID: String) -> String {
+        let explicit = networkModels.first(where: { $0.id == modelID })?.displayName
+        return ModelDisplayName.format(modelID, explicitDisplayName: explicit)
+    }
+
     private func modelNotice() -> String? {
         guard !turns.isEmpty, let saved = conversationModel, !saved.isEmpty,
               let loaded = capability?.model, loaded != saved else { return nil }
-        return "This chat used \(saved). Replies now come from \(loaded)."
+        return "This chat used \(displayName(for: saved)). Replies now come from \(displayName(for: loaded))."
     }
     /// A folder forces finish_answer only when the local provider can honor it.
     private func folderFinishRequired(route: ChatRoute, workspace: AgentWorkspace?, mcpEmpty: Bool) -> Bool {

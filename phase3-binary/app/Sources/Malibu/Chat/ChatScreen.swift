@@ -111,22 +111,33 @@ struct ChatScreen: View {
         return store.networkModels.first(where: { $0.id == modelID })?.supportsVision == true
     }
 
+    private var activeModelTooltip: String {
+        switch store.route {
+        case .thisMac:
+            return store.capability?.model ?? "Model loaded on this Mac"
+        case .network(let modelID):
+            return modelID
+        }
+    }
+
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let localLabel = store.capability.map { ModelDisplayName.format($0.model) }
+            ?? (isLocalProviderLoading ? "Loading model…" : "No model on this Mac")
+        let networkLabels = ModelDisplayName.pickerLabels(for: store.networkModels)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 Picker("Model", selection: $store.route) {
-                    Text(
-                        store.capability?.model
-                            ?? (isLocalProviderLoading ? "Loading model…" : "No model on this Mac")
-                    ).tag(ChatRoute.thisMac)
+                    Text(localLabel).tag(ChatRoute.thisMac)
                     ForEach(store.networkModels) { model in
-                        Text(model.id).tag(ChatRoute.network(model.id))
+                        Text(networkLabels[model.id] ?? model.humanReadableName)
+                            .tag(ChatRoute.network(model.id))
                     }
                 }
                 .pickerStyle(.menu)
                 .labelsHidden()
                 .fixedSize()
                 .disabled(store.isRunning)
+                .help(activeModelTooltip)
                 .accessibilityLabel("Model")
                 .accessibilityIdentifier("malibu.chat.model-picker")
 

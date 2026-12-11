@@ -88,13 +88,15 @@ struct ConnectedGatewayClient {
             guard let id = row["id"] as? String, !id.isEmpty, id.utf8.count <= 512,
                   !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
                   seen.insert(id).inserted else { return nil }
+            let displayName = ModelDisplayName.sanitizedExplicitDisplayName(row["display_name"] as? String)
             let context = row["max_context_tokens"] as? Int
             let output = row["max_output_tokens"] as? Int
             let capabilities = row["capabilities"] as? [String: Any]
             let tools = capabilities?["tools"] as? Bool ?? false
             let ehbp = capabilities?["ehbp"] as? Bool ?? false
             let vision = capabilities?["vision"] as? Bool ?? false
-            return ConnectedModel(id: id, contextWindow: context.flatMap { $0 > 0 ? $0 : nil },
+            return ConnectedModel(id: id, displayName: displayName,
+                                  contextWindow: context.flatMap { $0 > 0 ? $0 : nil },
                                   maxOutputTokens: output.flatMap { $0 > 0 ? $0 : nil },
                                   supportsTools: tools,
                                   supportsEHBP: ehbp,
