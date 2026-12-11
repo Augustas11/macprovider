@@ -2871,6 +2871,36 @@ final class ServingKnobsConfigTests: XCTestCase {
         }
     }
 
+    func testRuntimeRejectsUnappliedSamplingControlsDuringStreamingAdmission() async throws {
+        let cases: [(String, [String: Any])] = [
+            ("logit_bias", ["logit_bias": ["42": -100]]),
+            ("top_logprobs", ["top_logprobs": 5]),
+            ("min_p", ["min_p": 0.2]),
+        ]
+        for (param, extra) in cases {
+            let runtime = ModelRuntime(
+                modelID: "fixture-model",
+                warmSwapEnabled: false,
+                loader: { _ in throw TestRuntimeError.notExpected },
+                testCompletion: { _, _ in
+                    XCTFail("\(param) rejection must happen before inference")
+                    return CompletionResult(content: "unexpected", finishReason: "stop", promptTokens: 1, completionTokens: 1, settlementDisposition: .eligibleOwner)
+                }
+            )
+            let request = try Self.request(model: "fixture-model", stream: true, extra: extra)
+            do {
+                _ = try await runtime.acquireRequestHandle(request)
+                XCTFail("expected \(param) streaming rejection")
+            } catch let error as APIError {
+                XCTAssertEqual(error.status, 400, param)
+                XCTAssertEqual(error.code, "unsupported_sampling_parameter", param)
+                XCTAssertEqual(error.param, param)
+                XCTAssertFalse(error.inferenceRan, param)
+                XCTAssertFalse(error.settlementRan, param)
+            }
+        }
+    }
+
     func testRuntimeStrictPagedKVRejectsDuringStreamingPreflight() async throws {
         let runtime = ModelRuntime(
             modelID: "fixture-model",
