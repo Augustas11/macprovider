@@ -5,6 +5,15 @@ enum ConnectedApp: String, CaseIterable, Identifiable, Codable {
     var id: String { rawValue }
     var api: ConnectedAPI { self == .codex ? .responses : .chatCompletions }
     var slug: String { rawValue.lowercased() }
+    /// Agent identifier accepted by `POST /v1/signup/instant` (SPEC-006-R031).
+    var instantSignupAgent: String {
+        switch self {
+        case .codex: "codex"
+        case .openCode: "opencode"
+        case .cursor: "cursor"
+        case .goose, .crush: "other"
+        }
+    }
     var documentation: URL {
         let address = switch self {
         case .codex: "https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway"
@@ -56,12 +65,13 @@ struct ConnectedModel: Identifiable, Equatable {
     }
 }
 
-enum ConnectedAppsError: Error, LocalizedError {
+enum ConnectedAppsError: Error, LocalizedError, Equatable {
     case unsafeFile, conflict, invalidConfiguration, unavailableMetadata, credential, invalidResponse
     case openCodeSetupUpgrade, launcherSetupUpgrade
     case privacyUnavailable, privacyIdentityUnavailable, privacyBudgetInvalid, privacyConfigurationChanged, privacySetupUpgrade
     case ehbpUnavailable
     case unsupportedMedia, payloadTooLarge, visionUnavailable
+    case instantSignupInvalidEmail, instantSignupEmailNotAccepted, instantSignupSignInRequired, instantSignupDisabled, instantSignupRateLimited
     case http(Int), network
     var errorDescription: String? {
         switch self {
@@ -74,6 +84,11 @@ enum ConnectedAppsError: Error, LocalizedError {
         case .unsupportedMedia: "This model does not support images. Switch to a vision-capable model."
         case .payloadTooLarge: "Image attachment is too large for the gateway. Try a smaller image."
         case .visionUnavailable: "No vision capacity is currently available for this model. Try again shortly."
+        case .instantSignupInvalidEmail: "Enter a valid email address."
+        case .instantSignupEmailNotAccepted: "Use a permanent email address."
+        case .instantSignupSignInRequired: "This email already has a Malibu account. Sign in at Malibu Console to create a key."
+        case .instantSignupDisabled: "Instant signup is currently unavailable. Sign in at Malibu Console to create a key."
+        case .instantSignupRateLimited: "Signup limit reached. Try again later or sign in at Malibu Console."
         case .unsafeFile: "Configuration is not a bounded, user-owned regular file in a safe directory."
         case .conflict: "Configuration changed since preview or setup. No restore was performed; preserve your newer edits."
         case .launcherSetupUpgrade: "This managed launcher predates Malibu’s protected key handoff. Choose Restore setup, then Preview setup and Set up before launching. Your buyer key stays in Keychain."
