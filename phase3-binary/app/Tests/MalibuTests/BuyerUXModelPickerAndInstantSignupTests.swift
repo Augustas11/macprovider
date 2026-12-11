@@ -231,4 +231,41 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
         XCTAssertTrue(store.instantSignupNeedsConsoleSignIn)
         XCTAssertEqual(store.instantSignupMessage, ConnectedAppsError.instantSignupKeychainSaveFailed.localizedDescription)
     }
+
+    @MainActor
+    func testConnectedAppsStoreInstantSignupNeverOverwritesExistingKeychainKey() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-existing-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        var existingKey = "existing-paid-key-placeholder"
+        var keyPresentInKeychain = false
+        var calledNetwork = false
+
+        // Store initialized when Keychain appeared empty, then a key appears out-of-band before signup.
+        let store = ConnectedAppsStore(
+            home: home,
+            keyExists: { keyPresentInKeychain },
+            instantSignupRequest: { _, _ in
+                calledNetwork = true
+                return ConnectedGatewayClient.InstantSignupResult(
+                    apiKey: "new-key-must-not-clobber",
+                    keyID: "key_new",
+                    freeDailyTokens: 1_000_000,
+                    defaultModel: nil
+                )
+            },
+            saveKey: { existingKey = $0 }
+        )
+        XCTAssertFalse(store.hasBuyerKey)
+
+        keyPresentInKeychain = true
+        store.instantSignup(email: "buyer@example.com", agent: "codex")
+        await store.waitForOperation()
+
+        XCTAssertFalse(calledNetwork)
+        XCTAssertEqual(existingKey, "existing-paid-key-placeholder")
+        XCTAssertTrue(store.hasBuyerKey)
+        XCTAssertTrue(store.instantSignupFailed)
+        XCTAssertEqual(store.instantSignupMessage, ConnectedAppsError.instantSignupExistingKeyPresent.localizedDescription)
+    }
 }

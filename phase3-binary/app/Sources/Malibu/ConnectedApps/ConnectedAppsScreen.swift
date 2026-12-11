@@ -88,6 +88,15 @@ final class ConnectedAppsStore: ObservableObject {
         instantSignupMessage = nil
         instantSignupFailed = false
         instantSignupNeedsConsoleSignIn = false
+        // Re-check Keychain before minting so stale store state never clobbers an existing key.
+        if keyExists() {
+            hasBuyerKey = true
+            let message = ConnectedAppsError.instantSignupExistingKeyPresent.localizedDescription
+            instantSignupFailed = true
+            instantSignupMessage = message
+            status = message
+            return
+        }
         let normalizedEmail: String
         do {
             normalizedEmail = try ConnectedGatewayClient.normalizedInstantSignupEmail(email)
@@ -107,6 +116,12 @@ final class ConnectedAppsStore: ObservableObject {
         }) {
             do {
                 let result = try await self.instantSignupRequest(normalizedEmail, targetAgent)
+                // Re-check Keychain right before writing in case a key was saved concurrently.
+                if self.keyExists() {
+                    self.hasBuyerKey = true
+                    self.instantSignupNeedsConsoleSignIn = true
+                    throw ConnectedAppsError.instantSignupExistingKeyPresent
+                }
                 do {
                     try self.storeKey(result.apiKey)
                 } catch {
@@ -147,6 +162,7 @@ final class ConnectedAppsStore: ObservableObject {
                     error == .instantSignupSignInRequired
                         || error == .instantSignupDisabled
                         || error == .instantSignupKeychainSaveFailed
+                        || error == .instantSignupExistingKeyPresent
                 )
                 throw error
             }
@@ -576,20 +592,20 @@ struct ConnectedAppsScreen: View {
                                 .disabled(instantSignupEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.busy)
                                 .accessibilityIdentifier("connected-apps-instant-signup-button")
                             }
-                            if let message = store.instantSignupMessage {
-                                HStack(spacing: 8) {
-                                    Text(message)
-                                        .font(.caption)
-                                        .foregroundStyle(store.instantSignupFailed ? Color.red : Color.secondary)
-                                        .accessibilityIdentifier("connected-apps-instant-signup-message")
-                                    if store.instantSignupNeedsConsoleSignIn {
-                                        Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
-                                            .font(.caption)
-                                    }
-                                }
-                            }
                         }
                         Divider()
+                    }
+                    if let message = store.instantSignupMessage {
+                        HStack(spacing: 8) {
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(store.instantSignupFailed ? Color.red : Color.secondary)
+                                .accessibilityIdentifier("connected-apps-instant-signup-message")
+                            if store.instantSignupNeedsConsoleSignIn {
+                                Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
+                                    .font(.caption)
+                            }
+                        }
                     }
                     SecureField("Buyer API key", text: $buyerKey)
                     HStack {
