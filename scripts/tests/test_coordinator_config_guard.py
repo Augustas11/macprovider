@@ -370,7 +370,7 @@ class ShellGuardTests(unittest.TestCase):
         self.install_root = self.root / "opt/macprovider"
         self.install_root.mkdir(parents=True)
         (self.root / "run/lock").mkdir(parents=True)
-        self.updater_lock = self.root / "run/lock/macprovider-pearl-updater.lock"
+        self.updater_lock = self.root / "run/lock/malibu-station-updater.lock"
         self.deploy_lock = self.install_root / ".coordinator-deploy.lock"
         shim = self.root / "flock"
         shim.write_text(FLOCK_SHIM)
@@ -606,7 +606,7 @@ class ActivationWriterRefusalTests(unittest.TestCase):
             "REMOTE_CONFIG": str(self.config),
             "DEMO_TOKEN": "demo",
             "OPERATOR_KEY": "operator",
-            "MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE": str(self.root / "run/lock/macprovider-pearl-updater.lock"),
+            "MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE": str(self.root / "run/lock/malibu-station-updater.lock"),
             "MACPROVIDER_DEPLOY_LOCK_REQUIRED_UID": str(os.getuid()),
             "MACPROVIDER_DEPLOY_LOCK_REQUIRED_GID": str(self.root.stat().st_gid),
             "MACPROVIDER_FLOCK": str(bin_dir / "flock"),
