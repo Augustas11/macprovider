@@ -48,6 +48,30 @@ final class ModelDisplayNameTests: XCTestCase {
             ModelDisplayName.format("custom-org/MiniMax-M2-oQ4e-DFlash2"),
             "MiniMax M2"
         )
+        XCTAssertEqual(
+            ModelDisplayName.format("bartowski/Llama-3-8B-Instruct-Q4_K_M"),
+            "Llama 3 8B Instruct"
+        )
+        XCTAssertEqual(
+            ModelDisplayName.format("bartowski/Qwen3-32B-Q8_0"),
+            "Qwen3 32B"
+        )
+        XCTAssertEqual(
+            ModelDisplayName.format("org/Gemma-3-27B-IQ4_XS"),
+            "Gemma 3 27B"
+        )
+    }
+
+    func testPickerLabelsDisambiguateCollidingFormattedNames() {
+        let models = [
+            ConnectedModel(id: "orgA/Qwen3-8B-mlx", contextWindow: nil, maxOutputTokens: nil),
+            ConnectedModel(id: "orgB/Qwen3-8B", contextWindow: nil, maxOutputTokens: nil),
+            ConnectedModel(id: "zai-org/glm-5.3-uncensored", contextWindow: nil, maxOutputTokens: nil),
+        ]
+        let labels = ModelDisplayName.pickerLabels(for: models)
+        XCTAssertEqual(labels["orgA/Qwen3-8B-mlx"], "Qwen3 8B (orgA/Qwen3-8B-mlx)")
+        XCTAssertEqual(labels["orgB/Qwen3-8B"], "Qwen3 8B (orgB/Qwen3-8B)")
+        XCTAssertEqual(labels["zai-org/glm-5.3-uncensored"], "GLM 5.3 Uncensored")
     }
 
     func testFallbackPreservesOriginalWhenAllTokensArePackaging() {

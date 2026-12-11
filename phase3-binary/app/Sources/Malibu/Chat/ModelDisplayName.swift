@@ -6,7 +6,7 @@ import Foundation
 enum ModelDisplayName {
     private static let droppedPackagingTokens: Set<String> = [
         "mlx", "gguf", "bf16", "fp16", "fp8", "mxfp4",
-        "oq4", "oq4e", "oq8", "q4", "q8", "q4_k_m", "q8_0",
+        "oq4", "oq4e", "oq8", "q4", "q8",
         "mtp", "dflash", "dflash2", "dspark", "dwq", "gs32", "gs64",
     ]
 
@@ -60,26 +60,33 @@ enum ModelDisplayName {
             basename = trimmed
         }
 
-        let rawTokens = basename
-            .split(whereSeparator: { $0 == "-" || $0 == "_" })
+        // Split on '-' first so multi-segment GGUF quant tags like Q4_K_M or
+        // Q8_0 are recognized intact before splitting remaining '_' tokens.
+        let hyphenSegments = basename
+            .split(separator: "-")
             .map(String.init)
             .filter { !$0.isEmpty }
 
-        guard !rawTokens.isEmpty else { return basename }
+        guard !hyphenSegments.isEmpty else { return basename }
 
         var parts: [String] = []
         var bitSuffix: String?
 
-        for token in rawTokens {
-            let lower = token.lowercased()
-            if droppedPackagingTokens.contains(lower) {
+        for segment in hyphenSegments {
+            if isGGUFQuantSegment(segment.lowercased()) {
                 continue
             }
-            if let bits = parseBitQuantToken(lower) {
-                bitSuffix = "(\(bits)-bit)"
-                continue
+            for token in segment.split(separator: "_").map(String.init) where !token.isEmpty {
+                let lower = token.lowercased()
+                if droppedPackagingTokens.contains(lower) {
+                    continue
+                }
+                if let bits = parseBitQuantToken(lower) {
+                    bitSuffix = "(\(bits)-bit)"
+                    continue
+                }
+                parts.append(formatToken(token, lower: lower))
             }
-            parts.append(formatToken(token, lower: lower))
         }
 
         if parts.isEmpty {
@@ -91,6 +98,28 @@ enum ModelDisplayName {
         return parts.joined(separator: " ")
     }
 
+    /// Computes picker labels for a list of network models, disambiguating any
+    /// distinct model IDs whose formatted names collide.
+    static func pickerLabels(for models: [ConnectedModel]) -> [String: String] {
+        var counts: [String: Int] = [:]
+        var base: [String: String] = [:]
+        for model in models {
+            let label = model.humanReadableName
+            base[model.id] = label
+            counts[label, default: 0] += 1
+        }
+        var result: [String: String] = [:]
+        for model in models {
+            let label = base[model.id] ?? model.id
+            if (counts[label] ?? 0) > 1 {
+                result[model.id] = "\(label) (\(model.id))"
+            } else {
+                result[model.id] = label
+            }
+        }
+        return result
+    }
+
     private static func sanitizedExplicit(_ value: String?) -> String? {
         guard let raw = value else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -99,6 +128,24 @@ enum ModelDisplayName {
             return nil
         }
         return trimmed
+    }
+
+    /// Matches GGUF quantization tags such as `q4_k_m`, `q5_k_s`, `q6_k`, `q8_0`, `iq4_xs`.
+    private static func isGGUFQuantSegment(_ lower: String) -> Bool {
+        let parts = lower.split(separator: "_")
+        guard parts.count >= 2, let head = parts.first else { return false }
+        let isQuantHead: Bool
+        if head.hasPrefix("iq"), head.count >= 3, head.dropFirst(2).allSatisfy(\.isNumber) {
+            isQuantHead = true
+        } else if head.hasPrefix("q"), head.count >= 2, head.dropFirst().allSatisfy(\.isNumber) {
+            isQuantHead = true
+        } else {
+            isQuantHead = false
+        }
+        guard isQuantHead else { return false }
+        let tail = parts.dropFirst()
+        let allowedTail: Set<Substring> = ["0", "1", "k", "s", "m", "l", "xl", "xs", "xxs", "nl"]
+        return tail.allSatisfy { allowedTail.contains($0) }
     }
 
     private static func parseBitQuantToken(_ lower: String) -> String? {

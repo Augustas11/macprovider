@@ -121,7 +121,8 @@ struct ChatScreen: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let networkLabels = ModelDisplayName.pickerLabels(for: store.networkModels)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 Picker("Model", selection: $store.route) {
                     Text(
@@ -129,7 +130,8 @@ struct ChatScreen: View {
                             ?? (isLocalProviderLoading ? "Loading model…" : "No model on this Mac")
                     ).tag(ChatRoute.thisMac)
                     ForEach(store.networkModels) { model in
-                        Text(model.humanReadableName).tag(ChatRoute.network(model.id))
+                        Text(networkLabels[model.id] ?? model.humanReadableName)
+                            .tag(ChatRoute.network(model.id))
                     }
                 }
                 .pickerStyle(.menu)
