@@ -85,6 +85,7 @@ final class ConnectedAppsStore: ObservableObject {
     /// Creates a free-tier Malibu account via `POST /v1/signup/instant` (SPEC-006-R031),
     /// stores the returned key directly in Keychain, and loads gateway models.
     func instantSignup(email: String, agent: String? = nil) {
+        guard !busy else { return }
         instantSignupMessage = nil
         instantSignupFailed = false
         instantSignupNeedsConsoleSignIn = false
@@ -110,7 +111,9 @@ final class ConnectedAppsStore: ObservableObject {
         let targetAgent = ConnectedGatewayClient.normalizedInstantSignupAgent(agent ?? app.instantSignupAgent)
         modelsMessage = nil
         modelsLoadFailed = false
+        var keySaved = false
         run(onError: { message in
+            guard !keySaved else { return }
             self.instantSignupFailed = true
             self.instantSignupMessage = message
         }) {
@@ -128,6 +131,7 @@ final class ConnectedAppsStore: ObservableObject {
                     self.instantSignupNeedsConsoleSignIn = true
                     throw ConnectedAppsError.instantSignupKeychainSaveFailed
                 }
+                keySaved = true
                 self.hasBuyerKey = true
                 self.models = []
                 self.modelID = ""

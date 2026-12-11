@@ -268,4 +268,42 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
         XCTAssertTrue(store.instantSignupFailed)
         XCTAssertEqual(store.instantSignupMessage, ConnectedAppsError.instantSignupExistingKeyPresent.localizedDescription)
     }
+
+    @MainActor
+    func testConnectedAppsStoreInstantSignupPreservesSavedKeyWhenModelLoadCancelsAndIgnoresDoubleSubmit() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-postsave-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        var storedKey: String?
+        var signupCalls = 0
+
+        let store = ConnectedAppsStore(
+            home: home,
+            keyExists: { storedKey != nil },
+            loadGatewayModels: { _ in throw CancellationError() },
+            instantSignupRequest: { _, _ in
+                signupCalls += 1
+                try await Task.sleep(nanoseconds: 30_000_000)
+                return ConnectedGatewayClient.InstantSignupResult(
+                    apiKey: "test-instant-key-postsave",
+                    keyID: "key_postsave",
+                    freeDailyTokens: 1_000_000,
+                    defaultModel: nil
+                )
+            },
+            saveKey: { storedKey = $0 }
+        )
+
+        // Rapid double-submit while busy must issue only one signup POST.
+        store.instantSignup(email: "buyer@example.com", agent: "opencode")
+        store.instantSignup(email: "buyer@example.com", agent: "opencode")
+        await store.waitForOperation()
+
+        XCTAssertEqual(signupCalls, 1)
+        XCTAssertEqual(storedKey, "test-instant-key-postsave")
+        XCTAssertTrue(store.hasBuyerKey)
+        XCTAssertFalse(store.instantSignupFailed)
+        XCTAssertTrue(store.instantSignupMessage?.contains("Free key saved in Keychain") == true)
+        XCTAssertTrue(store.modelsLoadFailed)
+    }
 }
