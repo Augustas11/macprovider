@@ -1,20 +1,51 @@
 import subprocess
+import textwrap
 import unittest
 from pathlib import Path
-
-import yaml
 
 
 CI_YML = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
 
 
 def load_ci_required_script() -> str:
-    workflow = yaml.safe_load(CI_YML.read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["ci-required"]["steps"]
-    for step in steps:
-        if step.get("name") == "Require all CI jobs":
-            return step["run"]
-    raise AssertionError("ci-required 'Require all CI jobs' step not found")
+    """Extract the `Require all CI jobs` bash block using stdlib only."""
+    lines = CI_YML.read_text(encoding="utf-8").splitlines()
+    in_ci_required = False
+    in_target_step = False
+    collecting = False
+    block_indent = None
+    collected: list[str] = []
+
+    for line in lines:
+        if not in_ci_required:
+            if line == "  ci-required:":
+                in_ci_required = True
+            continue
+        if line and not line.startswith(" "):
+            break
+        if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+            break
+        if not in_target_step:
+            if line.strip() == "- name: Require all CI jobs":
+                in_target_step = True
+            continue
+        if not collecting:
+            if line.strip() == "run: |":
+                collecting = True
+            continue
+        if line.strip() == "":
+            collected.append("")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if block_indent is None:
+            block_indent = indent
+        if indent < block_indent:
+            break
+        collected.append(line)
+
+    if not collected:
+        raise AssertionError("ci-required 'Require all CI jobs' step not found")
+    return textwrap.dedent("\n".join(collected))
 
 
 class CiRequiredGateTests(unittest.TestCase):

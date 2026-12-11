@@ -171,10 +171,12 @@ jobs:
         run: make test-dist-${{ matrix.shard }}
 
   swift-test-shard:
-    # The XCTest suite split into four weight-balanced parallel shards. Because
-    # routine CLI-only PRs skip malibu-app-tests and run fast locked resolve
-    # (~1.5m), 4 test shards + swift-journeys fit GitHub's 5-runner macOS pool
-    # with minimal queueing. scripts/ci-swift-test-shard.py fails if the
+    # The XCTest suite split into four weight-balanced parallel shards. On
+    # routine CLI-only PRs, app_swift=false skips malibu-app-tests and
+    # swift-package-lock finishes in ~1.5m, so 4 test shards + swift-journeys
+    # occupy 5 macOS runners. On rarer shared CLI+App PRs (up to 7 macOS jobs),
+    # 1-2 jobs queue briefly behind the 5-runner pool, which is still faster
+    # than 2-shard 18m runs. scripts/ci-swift-test-shard.py fails if the
     # partition leaves any listed test unassigned or if a shard's run does not
     # contain exactly its assigned tests. Aggregated into `phase3-binary (swift test)`.
     name: phase3-binary (swift test shard ${{ matrix.shard }}/4)
