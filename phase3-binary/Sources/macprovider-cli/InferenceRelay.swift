@@ -1022,6 +1022,8 @@ actor InferenceRelay {
                     prepared = try await modelRuntime.relayBlindPrepare(request, privacyClass: privacySealer != nil)
                 } catch let error as APIError where error.code == "unsupported_sampling_penalty" {
                     throw RelayBlindProviderError.unsupportedSamplingPenalty
+                } catch let error as APIError where error.code == "unsupported_sampling_parameter" {
+                    throw RelayBlindProviderError.unsupportedSamplingParameter
                 } catch {
                     throw RelayBlindProviderError.providerUnsupported
                 }

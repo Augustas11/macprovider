@@ -678,6 +678,27 @@ final class RelayBlindProviderTests: XCTestCase {
         let unsupportedCompletionCount = await modelRuntime.completionCount()
         XCTAssertEqual(unsupportedCompletionCount, 1)
 
+        await frames.removeAll()
+        let unsupportedParameter = try makeInferenceMessage(
+            keys: keys,
+            model: model,
+            session: session,
+            requestID: "relay-unsupported-parameter",
+            inputCap: 5,
+            outputCap: 4,
+            extra: ["min_p": 0.05]
+        )
+        try await relay.handleInferenceRequest(unsupportedParameter)
+        let parameterBecameIdle = await relay.waitUntilIdle(timeoutSeconds: 5)
+        XCTAssertTrue(parameterBecameIdle)
+        let parameterFrames = await frames.values
+        let parameterEvidence = try XCTUnwrap(parameterFrames.first?["relay_blind_validation"] as? [String: Any])
+        XCTAssertEqual(parameterEvidence["state"] as? String, "rejected")
+        XCTAssertEqual(parameterEvidence["error_code"] as? String, "unsupported_sampling_parameter")
+        XCTAssertFalse(parameterFrames.contains { $0["type"] as? String == "inference_response_chunk" })
+        let parameterCompletionCount = await modelRuntime.completionCount()
+        XCTAssertEqual(parameterCompletionCount, 1)
+
         try await relay.handleInferenceRequest(valid)
         let replay = await frames.values.last
         XCTAssertEqual(replay?["status"] as? String, RelayBlindProviderError.executionAlreadyClaimed.code)
@@ -1119,6 +1140,7 @@ private actor RelayBlindTestRuntime: ModelRuntimeServing {
     }
     func acquireRequestHandle(_ request: ChatCompletionRequest) throws -> RequestHandle {
         try ModelRuntime.validateNativeSamplingPenalties(request)
+        try ModelRuntime.validateNativeUnsupportedSamplingControls(request)
         return RequestHandle(
             snapshot: RuntimeSnapshot(state: .ready, container: nil, modelID: model, modelHash: nil),
             registrationID: 1,
