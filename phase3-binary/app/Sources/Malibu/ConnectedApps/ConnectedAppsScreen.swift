@@ -107,7 +107,12 @@ final class ConnectedAppsStore: ObservableObject {
         }) {
             do {
                 let result = try await self.instantSignupRequest(normalizedEmail, targetAgent)
-                try self.storeKey(result.apiKey)
+                do {
+                    try self.storeKey(result.apiKey)
+                } catch {
+                    self.instantSignupNeedsConsoleSignIn = true
+                    throw ConnectedAppsError.instantSignupKeychainSaveFailed
+                }
                 self.hasBuyerKey = true
                 self.models = []
                 self.modelID = ""
@@ -138,7 +143,11 @@ final class ConnectedAppsStore: ObservableObject {
                     self.status = "Free API key saved in Keychain, but models could not be loaded: \(modelError)"
                 }
             } catch let error as ConnectedAppsError {
-                self.instantSignupNeedsConsoleSignIn = (error == .instantSignupSignInRequired || error == .instantSignupDisabled)
+                self.instantSignupNeedsConsoleSignIn = (
+                    error == .instantSignupSignInRequired
+                        || error == .instantSignupDisabled
+                        || error == .instantSignupKeychainSaveFailed
+                )
                 throw error
             }
         }

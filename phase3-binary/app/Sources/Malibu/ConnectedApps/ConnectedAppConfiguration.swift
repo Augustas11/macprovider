@@ -71,7 +71,7 @@ enum ConnectedAppsError: Error, LocalizedError, Equatable {
     case privacyUnavailable, privacyIdentityUnavailable, privacyBudgetInvalid, privacyConfigurationChanged, privacySetupUpgrade
     case ehbpUnavailable
     case unsupportedMedia, payloadTooLarge, visionUnavailable
-    case instantSignupInvalidEmail, instantSignupEmailNotAccepted, instantSignupSignInRequired, instantSignupDisabled, instantSignupRateLimited
+    case instantSignupInvalidEmail, instantSignupEmailNotAccepted, instantSignupSignInRequired, instantSignupDisabled, instantSignupRateLimited, instantSignupKeychainSaveFailed
     case http(Int), network
     var errorDescription: String? {
         switch self {
@@ -89,6 +89,7 @@ enum ConnectedAppsError: Error, LocalizedError, Equatable {
         case .instantSignupSignInRequired: "This email already has a Malibu account. Sign in at Malibu Console to create a key."
         case .instantSignupDisabled: "Instant signup is currently unavailable. Sign in at Malibu Console to create a key."
         case .instantSignupRateLimited: "Signup limit reached. Try again later or sign in at Malibu Console."
+        case .instantSignupKeychainSaveFailed: "Your free Malibu account was created, but the key could not be saved in Keychain. Check Keychain access or manage keys in Malibu Console."
         case .unsafeFile: "Configuration is not a bounded, user-owned regular file in a safe directory."
         case .conflict: "Configuration changed since preview or setup. No restore was performed; preserve your newer edits."
         case .launcherSetupUpgrade: "This managed launcher predates Malibu’s protected key handoff. Choose Restore setup, then Preview setup and Set up before launching. Your buyer key stays in Keychain."

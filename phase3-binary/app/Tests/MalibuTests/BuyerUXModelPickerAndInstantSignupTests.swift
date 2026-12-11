@@ -69,14 +69,14 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
     func testDecodeInstantSignupAndErrorMapping() throws {
         let valid = Data("""
         {
-          "api_key": "mb_live_test_secret_123",
+          "api_key": "test-instant-key-placeholder-123",
           "key_id": "key_abc",
           "free_daily_tokens": 1000000,
           "default_model": "glm-5.3-flash-uncensored"
         }
         """.utf8)
         let parsed = try ConnectedGatewayClient.decodeInstantSignup(valid)
-        XCTAssertEqual(parsed.apiKey, "mb_live_test_secret_123")
+        XCTAssertEqual(parsed.apiKey, "test-instant-key-placeholder-123")
         XCTAssertEqual(parsed.keyID, "key_abc")
         XCTAssertEqual(parsed.freeDailyTokens, 1_000_000)
         XCTAssertEqual(parsed.defaultModel, "glm-5.3-flash-uncensored")
@@ -113,7 +113,7 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
         var storedKey: String?
         var capturedEmail: String?
         var capturedAgent: String?
-        let secret = "mb_live_never_leak_this_key_999"
+        let secret = "test-instant-key-placeholder-999"
 
         let store = ConnectedAppsStore(
             home: home,
@@ -202,5 +202,33 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
         XCTAssertFalse(calledNetwork)
         XCTAssertTrue(store.instantSignupFailed)
         XCTAssertFalse(store.instantSignupNeedsConsoleSignIn)
+    }
+
+    @MainActor
+    func testConnectedAppsStoreInstantSignupKeychainFailurePreservesAccountCreatedGuidance() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-keychain-fail-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let store = ConnectedAppsStore(
+            home: home,
+            keyExists: { false },
+            instantSignupRequest: { _, _ in
+                ConnectedGatewayClient.InstantSignupResult(
+                    apiKey: "test-instant-key-placeholder-fail",
+                    keyID: "key_fail",
+                    freeDailyTokens: 1_000_000,
+                    defaultModel: nil
+                )
+            },
+            saveKey: { _ in throw ConnectedAppsError.credential }
+        )
+
+        store.instantSignup(email: "buyer@example.com", agent: "codex")
+        await store.waitForOperation()
+
+        XCTAssertFalse(store.hasBuyerKey)
+        XCTAssertTrue(store.instantSignupFailed)
+        XCTAssertTrue(store.instantSignupNeedsConsoleSignIn)
+        XCTAssertEqual(store.instantSignupMessage, ConnectedAppsError.instantSignupKeychainSaveFailed.localizedDescription)
     }
 }
