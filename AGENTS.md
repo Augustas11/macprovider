@@ -1,8 +1,8 @@
 # MacProvider Agent Guide
 
 Start here. Follow this path from change to merge. Every rule a machine can
-check is enforced in code (`scripts/golden/`, `phase4-coordinator/.golangci.yml`,
-`scripts/check_spec_governance.py`, and `.github/workflows/ci.yml`); this file
+check is enforced in code (`scripts/check_spec_governance.py` and
+`.github/workflows/ci.yml`; golden-path proofs run locally, see below); this file
 states the workflow, the golden path registry, the commands to run, and where
 the laws live.
 
@@ -16,10 +16,9 @@ the laws live.
    git fetch origin
    git worktree add ../macprovider-<topic> -b <scope>/<topic> origin/main
    ```
-3. **Every touched golden path is proven.** Before pushing, `make golden-affected`
-   (or `make golden-check` for core changes) passes with zero lint violations,
-   all formal specs + broken-config checks green, drift lock synced, DB-trace
-   conformance green, boundary fuzz seeds green, and seeded-DB E2E green.
+3. **Run the golden proofs for the seams you touch.** Before pushing,
+   `make golden-affected` passes. It runs malibu-core's proofs for the golden
+   paths this diff feeds; it does not build or test the Swift change itself.
 4. **Done means live.** Merge only after the required checks `ci-required`
    and `pr-reviewer` succeed and the private 4-lane audit is 0 C/H/M (see the
    merge gate under Operational Discipline), record any remaining live
@@ -28,63 +27,35 @@ the laws live.
 5. **Never publish internal information on GitHub** (keys, IPs, private hosts,
    machine names, home paths, supplier/margin/customer/audit details).
 
-## Golden Path Registry
+## Golden Paths and Core Laws
 
-Canonical machine-readable registry: [`golden/registry.json`](golden/registry.json)  
-Drift lock: [`golden/drift-lock.json`](golden/drift-lock.json)
-
-| Path ID | Flow | Formal Spec & Broken Proof | Seeded-DB E2E (`test/integration`) |
-|---|---|---|---|
-| `buyer-auth` | OAuth/handoff, demo, API keys, wallet sessions | `golden/specs/buyer-auth.{spec,broken}.json` | `TestGoldenPath_BuyerAuth_SeededDB` |
-| `provider-onboarding` | Register, App Attest, MDM enroll, WS admission | `golden/specs/provider-onboarding.{spec,broken}.json` | `TestGoldenPath_ProviderOnboarding_SeededDB` |
-| `inference-loop` | `/v1/models`, `/v1/chat/completions`, WS dispatch, SSE | `golden/specs/inference-loop.{spec,broken}.json` | `TestGoldenPath_InferenceLoop_SeededDB` |
-| `billing-settlement` | Prepaid balance, routed billing, allowance, ledger | `golden/specs/billing-settlement.{spec,broken}.json` | `TestGoldenPath_BillingSettlement_SeededDB` |
-| `provider-payouts` | EIP-712 wallet, payout attempts, ledger claim, rewards | `golden/specs/provider-payouts.{spec,broken}.json` | `TestGoldenPath_ProviderPayouts_SeededDB` |
-| `receipt-verification` | `phase7-verify` CLI, JCS/Ed25519, settlement verdicts | `golden/specs/receipt-verification.{spec,broken}.json` | `TestGoldenPath_ReceiptVerification_SeededDB` |
-| `trust-pools` | Trust pool lifecycle, creator proxy, relay-blind privacy | `golden/specs/trust-pools.{spec,broken}.json` | `TestGoldenPath_TrustPools_SeededDB` |
-
-## Core Laws (ADRs)
-
-All architectural laws live in [`docs/adrs/`](docs/adrs/README.md) and are
-enforced by CI:
-
-- [`ADR-001`](docs/adrs/ADR-001-one-canonical-path.md) — One canonical path per golden flow.
-- [`ADR-002`](docs/adrs/ADR-002-one-owner-per-concept.md) — One owner per shared concept.
-- [`ADR-003`](docs/adrs/ADR-003-golden-paths-require-proof.md) — Golden paths change only with formal spec, drift lock, DB-trace, fuzz, and E2E proofs passing.
-- [`ADR-004`](docs/adrs/ADR-004-unbypassable-guards.md) — Lint rules, golden tests, and CI guard files are unbypassable.
+The golden path registry, formal specs, drift lock and ADR-001..004 live in
+[`MalibuAI/malibu-core`](https://github.com/MalibuAI/malibu-core)
+(`golden/registry.json`, `docs/adrs/`). Each golden path lists the files in
+this repo that feed it under `external_owner_files["malibu-apple"]`.
+`make golden-affected` maps your diff through that list and runs only the
+affected Go proofs in a malibu-core checkout (`MALIBU_CORE_DIR`, default
+`../malibu-core`). A change that maps to no golden path fast-skips.
 
 ## Commands to Run
 
 ```bash
-# Golden-path proofs (fast-skips unrelated changes; full run on core changes)
-make golden-affected                       # selective proofs for current diff
-make golden-check                          # full lint + specs + drift + all 7 paths
-make golden-lint                           # ADR-001..004 lint + guard self-tests
-make golden-specs                          # exhaustive BFS spec + broken-config check
-python3 scripts/golden/check_drift_lock.py --update  # after reviewing/updating a spec
+# Golden-path proofs for this diff (runs in a malibu-core checkout)
+make golden-affected                       # MALIBU_CORE_DIR=../malibu-core by default
 
-# Service builds, tests, and static checks
-make test                                  # coordinator, gateway, integration, dist
-make vet                                   # go vet across all Go modules
-make lint-coordinator                      # golangci-lint (depguard + forbidigo)
-make fmt-check                             # verify gofmt across Go modules
+# Builds, tests, and static checks
+make test                                  # dist test shards
+make pr-fast                               # fast pre-push checks
 cd phase3-binary && swift test             # Swift CLI & runtime tests
 
 # Live releases & ops (ONLY through scripts/ops/)
 scripts/ops/cli-release.sh status          # CLI release train
 scripts/ops/catalog-activate.sh status     # catalog / CB / native-MTP policy
-scripts/ops/pearl-runtime.sh status        # Pearl runtime train
 ```
 
 ## Repo Layout
 
-- `golden/` — Golden path registry (`registry.json`), formal specs & broken proofs (`specs/`), and drift lock (`drift-lock.json`).
-- `docs/adrs/` — Core Architecture Decision Records (`ADR-001`..`ADR-004`).
 - `phase3-binary/` — Swift `macprovider-cli`, Malibu.app, and provider runtime.
-- `phase4-coordinator/` — Go coordinator (pool, billing, payouts, onboarding, trust pools, rewards, stats).
-- `phase5-gateway/` — Go OpenAI-compatible gateway (buyer auth, routing, settlement journal).
-- `phase7-verify/` — Standalone Go receipt verifier CLI.
-- `test/integration/` — Cross-service coordinator/gateway E2E harness (seeded SQLite DBs).
 - `specs/` — Normative protocol specs (`SPEC-NNN-*.md`, `AUTHORITY.json`, `CONFORMANCE.json`).
 
 ## 2-Surface Product Boundary
@@ -118,7 +89,7 @@ Malibu has exactly two user surfaces. Put each feature on one of them.
 - **One CI run at a time.** Only the next-to-merge PR runs CI (macOS runner pool is fixed). Cancel out-of-turn `CI` workflow runs (`gh run cancel <id>`); never cancel `PR Review Request` or `PR Reviewer` runs.
 - **Every change goes through a PR.** `main` is protected (required checks, no direct pushes, admins included), so docs-only changes also land by PR.
 - **One campaign, one PR.** Check `gh pr list --state open --search "<issue>"` before opening a new PR; freeze green campaign PRs.
-- **Every PR needs a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge; give sensitive paths the closest scrutiny: `phase4-coordinator/internal/{billing,buyer,auth,payout,requestlog}/` and `phase5-gateway/internal/{router,auth,settlement}/`. This repo is public: store audit write-ups only in private `macprovider-internal` and never post audit summaries or findings on GitHub.
+- **Every PR needs a 4-lane audit** (code, security, architecture, adversarial verifier; 0 CRITICAL/HIGH/MEDIUM) before merge; give the provider's coordinator, relay, attestation, privacy and receipt code (`phase3-binary/Sources/macprovider-cli/`) the closest scrutiny. This repo is public: store audit write-ups only in the private internal repo and never post audit summaries or findings on GitHub.
 - **Merge gate:** both required checks, `ci-required` and `pr-reviewer`, must be `SUCCESS`, the ruleset's approval and code-owner review must pass, and `gh pr view <num> --comments` must show no unaddressed bot findings. The `pr-reviewer` commit status is the gate; the `reviewer: ready` label is informational. Every new head (including "Update branch", which the strict `ci-required` rule forces) gets a fresh review; a new finding on an unchanged diff follows the wrong-`failure` rule below.
   `pr-reviewer` is required by classic branch protection on `main` (with `ci-required`, both pinned to the GitHub Actions app); the ruleset separately requires `ci-required`, the approval, and code-owner review. Keep `pr-reviewer` out of the ruleset: the ruleset has no bypass, so break-glass below could not remove it.
   - **No status, `error`, or a `pending` older than 35 minutes:** first check that no review is still running

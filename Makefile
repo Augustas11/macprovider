@@ -4,9 +4,18 @@
         test-dist-catalog test-dist-python test-dist-python1 test-dist-python2 \
         test-dist-release test-dist-ops test-dist-deploy \
         test-byom-e2e test-byom-discovery-journey test-openai-wire test-local-chat-app-core \
-        check-exceptions verify-autotune-catalog pr-fast
+        check-exceptions verify-autotune-catalog pr-fast golden-affected
 
 test: test-dist
+
+# Golden-path proofs live in malibu-core (golden/registry.json). This maps the
+# current diff through each path's external_owner_files["malibu-apple"] and runs
+# only the affected Go proofs there. Fails closed if malibu-core is missing.
+MALIBU_CORE_DIR ?= ../malibu-core
+golden-affected:
+	@test -f "$(MALIBU_CORE_DIR)/scripts/golden/run_affected.py" || { \
+		echo "FAIL golden-affected: malibu-core checkout not found at $(MALIBU_CORE_DIR)/ (set MALIBU_CORE_DIR)." >&2; exit 1; }
+	python3 "$(MALIBU_CORE_DIR)/scripts/golden/run_affected.py" --repo malibu-apple --repo-root "$(CURDIR)"
 
 # Opt-in Studio acceptance. The script requires a verified host, exclusive
 # provider window and isolated no-join provider PID; it is not part of CI.
