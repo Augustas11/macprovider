@@ -121,14 +121,13 @@ struct ChatScreen: View {
     }
 
     private var header: some View {
+        let localLabel = store.capability.map { ModelDisplayName.format($0.model) }
+            ?? (isLocalProviderLoading ? "Loading model…" : "No model on this Mac")
         let networkLabels = ModelDisplayName.pickerLabels(for: store.networkModels)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
                 Picker("Model", selection: $store.route) {
-                    Text(
-                        store.capability?.model.map { ModelDisplayName.format($0) }
-                            ?? (isLocalProviderLoading ? "Loading model…" : "No model on this Mac")
-                    ).tag(ChatRoute.thisMac)
+                    Text(localLabel).tag(ChatRoute.thisMac)
                     ForEach(store.networkModels) { model in
                         Text(networkLabels[model.id] ?? model.humanReadableName)
                             .tag(ChatRoute.network(model.id))

@@ -88,14 +88,7 @@ struct ConnectedGatewayClient {
             guard let id = row["id"] as? String, !id.isEmpty, id.utf8.count <= 512,
                   !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
                   seen.insert(id).inserted else { return nil }
-            let displayName: String? = (row["display_name"] as? String).flatMap { raw in
-                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, trimmed.utf8.count <= 256,
-                      !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
-                    return nil
-                }
-                return trimmed
-            }
+            let displayName = ModelDisplayName.sanitizedExplicitDisplayName(row["display_name"] as? String)
             let context = row["max_context_tokens"] as? Int
             let output = row["max_output_tokens"] as? Int
             let capabilities = row["capabilities"] as? [String: Any]

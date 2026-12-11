@@ -12,13 +12,28 @@ final class ModelDisplayNameTests: XCTestCase {
         )
     }
 
-    func testBlankOrControlCharExplicitDisplayNameFallsBackToFormatter() {
+    func testBlankControlBidiOrOverlongExplicitDisplayNameFallsBackToFormatter() {
         XCTAssertEqual(
             ModelDisplayName.format("zai-org/glm-5.3-uncensored", explicitDisplayName: "   "),
             "GLM 5.3 Uncensored"
         )
         XCTAssertEqual(
             ModelDisplayName.format("zai-org/glm-5.3-uncensored", explicitDisplayName: "Bad\nName"),
+            "GLM 5.3 Uncensored"
+        )
+        XCTAssertEqual(
+            ModelDisplayName.format("zai-org/glm-5.3-uncensored", explicitDisplayName: "Spoof\u{202E}Name"),
+            "GLM 5.3 Uncensored"
+        )
+        XCTAssertEqual(
+            ModelDisplayName.format("zai-org/glm-5.3-uncensored", explicitDisplayName: "Zero\u{200B}Width"),
+            "GLM 5.3 Uncensored"
+        )
+        XCTAssertEqual(
+            ModelDisplayName.format(
+                "zai-org/glm-5.3-uncensored",
+                explicitDisplayName: String(repeating: "A", count: ModelDisplayName.maxExplicitDisplayNameUTF8Bytes + 1)
+            ),
             "GLM 5.3 Uncensored"
         )
     }

@@ -39,8 +39,10 @@ enum ModelDisplayName {
         "vl": "VL",
     ]
 
+    static let maxExplicitDisplayNameUTF8Bytes = 256
+
     static func format(_ modelID: String, explicitDisplayName: String? = nil) -> String {
-        if let explicit = sanitizedExplicit(explicitDisplayName) {
+        if let explicit = sanitizedExplicitDisplayName(explicitDisplayName) {
             return explicit
         }
 
@@ -120,12 +122,23 @@ enum ModelDisplayName {
         return result
     }
 
-    private static func sanitizedExplicit(_ value: String?) -> String? {
+    /// Validates an explicit `display_name` from gateway metadata or callers,
+    /// rejecting empty strings, overlong values, control characters, and Unicode
+    /// format/bidi scalars (general category Cf) that could spoof picker labels.
+    static func sanitizedExplicitDisplayName(_ value: String?) -> String? {
         guard let raw = value else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+        guard !trimmed.isEmpty, trimmed.utf8.count <= maxExplicitDisplayNameUTF8Bytes else {
             return nil
+        }
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.controlCharacters.contains(scalar) {
+                return nil
+            }
+            let category = scalar.properties.generalCategory
+            if category == .control || category == .format {
+                return nil
+            }
         }
         return trimmed
     }
