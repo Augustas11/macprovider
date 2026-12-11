@@ -2796,6 +2796,53 @@ final class ServingKnobsConfigTests: XCTestCase {
         }
     }
 
+    func testRuntimeRejectsUnappliedSamplingControlsBeforeCompletionRuns() async throws {
+        let cases: [(String, [String: Any])] = [
+            ("logit_bias", ["logit_bias": ["42": -100]]),
+            ("top_logprobs", ["top_logprobs": 5]),
+            ("min_p", ["min_p": 0.2]),
+        ]
+        for (param, extra) in cases {
+            let runtime = ModelRuntime(
+                modelID: "fixture-model",
+                warmSwapEnabled: false,
+                loader: { _ in throw TestRuntimeError.notExpected },
+                testCompletion: { _, _ in
+                    XCTFail("\(param) rejection must happen before inference")
+                    return CompletionResult(content: "unexpected", finishReason: "stop", promptTokens: 1, completionTokens: 1, settlementDisposition: .eligibleOwner)
+                }
+            )
+            let request = try Self.request(model: "fixture-model", extra: extra)
+            do {
+                _ = try await runtime.complete(request)
+                XCTFail("expected \(param) rejection")
+            } catch let error as APIError {
+                XCTAssertEqual(error.status, 400, param)
+                XCTAssertEqual(error.code, "unsupported_sampling_parameter", param)
+                XCTAssertEqual(error.param, param)
+                XCTAssertFalse(error.inferenceRan, param)
+                XCTAssertFalse(error.settlementRan, param)
+            }
+        }
+    }
+
+    func testNeutralSamplingControlsAndIgnoredLogprobsStayAccepted() throws {
+        let neutral: [[String: Any]] = [
+            ["logit_bias": [String: Any]()],
+            ["logit_bias": NSNull()],
+            ["top_logprobs": 0],
+            ["top_logprobs": NSNull()],
+            ["min_p": 0],
+            ["min_p": 0.0],
+            ["logprobs": true],
+            ["logprobs": false],
+        ]
+        for extra in neutral {
+            let request = try Self.request(model: "fixture-model", extra: extra)
+            XCTAssertNoThrow(try ModelRuntime.validateNativeUnsupportedSamplingControls(request), "\(extra)")
+        }
+    }
+
     func testRuntimeRejectsNonDefaultFrequencyPenaltyDuringStreamingAdmission() async throws {
         let runtime = ModelRuntime(
             modelID: "fixture-model",

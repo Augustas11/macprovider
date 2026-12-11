@@ -8866,6 +8866,50 @@ maxTokens: 1,
         }
     }
 
+    /// Rejects OpenAI sampling controls the native MLX runtime does not apply,
+    /// so a buyer is never billed for output that silently ignored them.
+    /// `logprobs` itself stays accepted-and-ignored per SPEC-006; the provider
+    /// no longer advertises it, so the coordinator refuses `logprobs: true`.
+    nonisolated static func validateNativeUnsupportedSamplingControls(_ request: ChatCompletionRequest) throws {
+        let source = request.promptSource
+        if let bias = source.logitBias, isActiveJSONControl(bias) {
+            throw unsupportedSamplingControl("logit_bias")
+        }
+        if let top = source.topLogprobs, isActiveJSONControl(top) {
+            throw unsupportedSamplingControl("top_logprobs")
+        }
+        if let minP = source.minP, isActiveJSONControl(minP) {
+            throw unsupportedSamplingControl("min_p")
+        }
+    }
+
+    /// Absent, null, zero and an empty object or array leave sampling unchanged.
+    nonisolated private static func isActiveJSONControl(_ value: MacProviderCore.JSONValue) -> Bool {
+        switch value {
+        case .null:
+            return false
+        case .int(let number):
+            return number != 0
+        case .double(let number):
+            return number != 0
+        case .object(let object):
+            return !object.isEmpty
+        case .array(let array):
+            return !array.isEmpty
+        case .string, .bool:
+            return true
+        }
+    }
+
+    nonisolated private static func unsupportedSamplingControl(_ param: String) -> APIError {
+        APIError(
+            status: 400,
+            message: "\(param) is not supported by the native MLX provider runtime; omit it",
+            code: "unsupported_sampling_parameter",
+            param: param
+        )
+    }
+
     nonisolated static func requestHasStableRequestID(_ request: ChatCompletionRequest) -> Bool {
         nonEmpty(request.requestID) != nil
     }
@@ -9620,6 +9664,7 @@ maxTokens: 1,
         try request.validateModelMatches(snapshot.modelID, aliases: aliases)
         try ToolSelectionPolicy.validateRequest(request, loadedModelID: toolSelectionModelID(snapshot), runtime: "mlx_cache")
         try Self.validateNativeSamplingPenalties(request)
+        try Self.validateNativeUnsupportedSamplingControls(request)
         let drainCancelled = DrainCancelToken()
         let registrationID = registerInFlight { drainCancelled.fire() }
         return RequestHandle(
