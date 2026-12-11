@@ -389,6 +389,7 @@ actor ShardGroupRuntime: ModelRuntimeServing {
         guard request.presencePenalty == 0, request.frequencyPenalty == 0, request.repetitionPenalty == 1, request.topK == 0 else {
             throw APIError(status: 400, message: "Penalties and top_k are not supported by a shard group yet", code: "shard_group_sampling_unsupported")
         }
+        try ModelRuntime.validateNativeUnsupportedSamplingControls(request)
         let promptTokens = try Self.promptTokens(for: request, prompting: prompting)
         // SPEC-018 §3.12, as the single-Mac runtime resolves it: a prompt that
         // leaves `<think>` open splits the output into reasoning and content.

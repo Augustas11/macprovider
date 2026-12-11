@@ -303,6 +303,7 @@ final class OpenAICompatibleLoopbackRuntimeTests: XCTestCase {
             "temperature": 0.2,
             "max_tokens": 64,
             "parallel_tool_calls": false,
+            "min_p": 0.05,
         ]
         let request = try ChatCompletionRequest.parse(data: JSONSerialization.data(withJSONObject: body))
         let data = try OpenAICompatibleLoopbackRuntime.encodeUpstreamRequest(request, upstreamModelName: "qwen")
@@ -322,6 +323,7 @@ final class OpenAICompatibleLoopbackRuntimeTests: XCTestCase {
         XCTAssertEqual(sent["tool_choice"] as? String, "auto")
         XCTAssertEqual((sent["tools"] as? [[String: Any]])?.count, 1)
         XCTAssertEqual(sent["parallel_tool_calls"] as? Bool, false)
+        XCTAssertEqual(sent["min_p"] as? Double, 0.05)
 
         let messages = try XCTUnwrap(sent["messages"] as? [[String: Any]])
         XCTAssertEqual(messages.count, 4)

@@ -11,7 +11,7 @@ final class HostingDXCompleteTests: XCTestCase {
             probedAtUnix: 1_700_000_000
         )
         XCTAssertNotNil(report)
-        XCTAssertEqual(report?.params, ["json_object", "json_schema", "logprobs", "reasoning", "tools"])
+        XCTAssertEqual(report?.params, ["json_object", "json_schema", "reasoning", "tools"])
 
         let byomReport = CapabilityProbeEvaluator.evaluateLoadedRuntime(
             wireModelID: "custom/my-model",
