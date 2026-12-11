@@ -73,8 +73,8 @@ setup_swift_only() {
   commit_all base >/dev/null; git rev-parse HEAD
   echo y >phase3-binary/Sources/a.swift; commit_all change >/dev/null
 }
-assert_detect "Swift-only PR (triggers both cli & app)" setup_swift_only true true \
-  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
+assert_detect "Swift-only PR (cli_swift only, skip app & ops & release)" setup_swift_only true true \
+  "cli_swift=true app_swift=false release_compile=false dist=true catalog=true ops=false"
 
 setup_docs_only() {
   mkdir -p docs; echo a >CHANGES.md; echo b >docs/guide.md
@@ -220,6 +220,31 @@ while IFS= read -r read_path; do
 done <"${TMPDIR:-/tmp}/app-swift-read-paths.$$"
 rm -f "${TMPDIR:-/tmp}/app-swift-read-paths.$$"
 
+# Every ../Sources/* and ../dist/* path imported by phase3-binary/app/project.yml
+# must trip BOTH cli_swift=true and app_swift=true so shared CLI/App files can
+# never drift out of the app_swift gate.
+app_shared_project_paths() {
+  local root
+  root="$(cd "$SCRIPT_DIR/.." && pwd)"
+  grep -oE '\.\./(Sources|dist)/[A-Za-z0-9_./-]+' "$root/phase3-binary/app/project.yml" 2>/dev/null |
+    sed -E 's#^\.\./#phase3-binary/#' | sort -u |
+    while IFS= read -r p; do
+      if [ -d "$root/$p" ]; then echo "$p/Fixture.swift"; else echo "$p"; fi
+    done
+}
+app_shared_project_paths >"${TMPDIR:-/tmp}/app-shared-paths.$$"
+[ -s "${TMPDIR:-/tmp}/app-shared-paths.$$" ] || { echo "FAIL | project.yml shared-path scan found nothing"; fail=1; }
+while IFS= read -r shared_path; do
+  [ -n "$shared_path" ] || continue
+  setup_shared_path() {
+    mkdir -p "$(dirname "$shared_path")"; echo x >"$shared_path"
+    commit_all base >/dev/null; git rev-parse HEAD
+    echo y >"$shared_path"; commit_all change >/dev/null
+  }
+  assert_detect "App-shared path $shared_path" setup_shared_path true true "cli_swift=true app_swift=true"
+done <"${TMPDIR:-/tmp}/app-shared-paths.$$"
+rm -f "${TMPDIR:-/tmp}/app-shared-paths.$$"
+
 # --- dist / catalog / ops shard gates ---------------------------------------
 
 # One changed path, asserted against every gate named in $3.
@@ -307,19 +332,25 @@ assert_one_path "Malibu app test-*.mjs (app + dist)" phase3-binary/app/Tests/Mal
   "cli_swift=false app_swift=true release_compile=false dist=true catalog=false ops=true"
 assert_one_path "verify-app-package-lock.py (app + dist)" scripts/verify-app-package-lock.py true true \
   "cli_swift=false app_swift=true release_compile=false dist=true catalog=true ops=true"
-# ANY change under phase3-binary/Sources/ triggers cli_swift, app_swift, AND
-# release_compile (ADR-004: no brittle filename allowlist for Release compile).
-assert_one_path "CLI source (cli + app + release)" phase3-binary/Sources/macprovider-cli/Routine.swift true true \
-  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
+# Routine CLI source changes run cli_swift only (skip app_swift, ops, and
+# 18-minute Release compile on PR; main push runs Release compile).
+assert_one_path "CLI routine source (cli only, skip app/ops/release)" phase3-binary/Sources/macprovider-cli/Routine.swift true true \
+  "cli_swift=true app_swift=false release_compile=false dist=true catalog=true ops=false"
+assert_one_path "CLI entry MacProviderCLI.swift (triggers release)" phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift true true \
+  "cli_swift=true app_swift=false release_compile=true dist=true catalog=true ops=false"
+assert_one_path "CoordinatorClient.swift (triggers release & ops)" phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift true true \
+  "cli_swift=true app_swift=false release_compile=true dist=true catalog=true ops=true"
+assert_one_path "ci-spm-mtime-cache.py (triggers cli_swift)" scripts/ci-spm-mtime-cache.py true true \
+  "cli_swift=true app_swift=false release_compile=false dist=true catalog=true ops=true"
 assert_one_path "Package.resolved (triggers release_compile)" phase3-binary/Package.resolved true true \
-  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
+  "cli_swift=true app_swift=false release_compile=true dist=true catalog=true ops=true"
 assert_one_path "Package.swift (triggers release_compile)" phase3-binary/Package.swift true true \
-  "cli_swift=true app_swift=true release_compile=true dist=true catalog=true ops=true"
-assert_one_path "Swift test (skip catalog & release)" phase3-binary/Tests/macprovider-cliTests/XTests.swift true true \
-  "cli_swift=true app_swift=true release_compile=false dist=true catalog=false ops=true"
+  "cli_swift=true app_swift=false release_compile=true dist=true catalog=true ops=true"
+assert_one_path "Swift test (skip app, ops, catalog & release)" phase3-binary/Tests/macprovider-cliTests/XTests.swift true true \
+  "cli_swift=true app_swift=false release_compile=false dist=true catalog=false ops=false"
 # check-catalog-swift-fixtures.py (catalog2) reads this test's fixture keys.
-assert_one_path "Swift fixture test (run catalog, skip release)" phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift true true \
-  "cli_swift=true app_swift=true release_compile=false dist=true catalog=true ops=true"
+assert_one_path "Swift fixture test (run catalog, skip app/ops/release)" phase3-binary/Tests/macprovider-cliTests/AutotuneRecommendTests.swift true true \
+  "cli_swift=true app_swift=false release_compile=false dist=true catalog=true ops=false"
 
 # Every docs/ page a non-doc file refers to must run the dist shards. Joined
 # path forms ("docs" / "runbooks") count as references too.
@@ -499,7 +530,8 @@ setup_catalog_sync_with_source_pin() {
 }
 assert_detect "catalog sync + malibu-core source pin" setup_catalog_sync_with_source_pin true true "catalog_only=true version_only=false"
 
-# The pin alone is not a catalog release: no catalog file changed.
+# The pin alone is not a catalog release (no catalog file changed) and does not
+# trigger Swift builds (only catalog-provenance and Python tests read it).
 setup_source_pin_only() {
   mkdir -p phase3-binary/catalog
   printf '%040d\n' 1 >phase3-binary/catalog/malibu-core-source.txt
@@ -507,7 +539,8 @@ setup_source_pin_only() {
   printf '%040d\n' 2 >phase3-binary/catalog/malibu-core-source.txt
   commit_all pin >/dev/null
 }
-assert_detect "malibu-core source pin alone (fail open)" setup_source_pin_only true true "catalog_only=false"
+assert_detect "malibu-core source pin alone (skip swift)" setup_source_pin_only false true \
+  "cli_swift=false app_swift=false release_compile=false catalog_only=false"
 
 # FAIL OPEN: an unresolvable base leaves every gate true (and version_only=false).
 setup_fail_open() {

@@ -146,9 +146,18 @@ catalog_exempt() {
 }
 
 # The ops shard (scripts/ops/test-*) clones this repository and runs the ops
-# entry points against it, so it reads scripts/, ops/, all of phase3-binary/
-# (app included), specs, runbooks, and the release train.
+# entry points against it, so it reads scripts/, ops/, catalog/dist/Package
+# files, specs, runbooks, and CoordinatorClient.swift (binaryVersion).
+# Ordinary Swift sources and XCTest files are not read by scripts/ops/*.
 ops_exempt() {
+  case "$1" in
+    phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
+    phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift|\
+    phase3-binary/Sources/macprovider-cli/DecodePathIdentity.generated.swift)
+      return 1 ;;
+    phase3-binary/Sources/*|phase3-binary/Tests/*)
+      return 0 ;;
+  esac
   dist_exempt "$1"
 }
 
@@ -170,6 +179,10 @@ classify() {
     total=$((total + 1))
     hit_swift=0
     case "$f" in
+      # Catalog provenance pin is only read by check-catalog-matches-malibu-core.py
+      # (Ubuntu catalog-provenance job) and Python tests — no Swift target reads it.
+      phase3-binary/catalog/malibu-core-source.txt)
+        ;;
       # Malibu.app-only paths: run malibu-app-tests, skip CLI SwiftPM shards,
       # BYOM journeys, and locked SwiftPM resolve (#2739).
       phase3-binary/app/*|scripts/install-pinned-xcodegen.sh|\
@@ -177,19 +190,30 @@ classify() {
         app_swift=true
         matched_app_swift=$((matched_app_swift + 1))
         hit_swift=1 ;;
-      # Non-app phase3-binary paths (including shared ../Sources/... files
-      # imported by phase3-binary/app/project.yml, dist/install.sh bundled by
-      # the app, and recovery tests run in malibu-app-tests), shared cross-
-      # language fixtures read by both CLI tests and MalibuTests
-      # (test/fixtures/*, testdata/*), plus workflow, Makefile, .gitattributes,
-      # and this detector: run BOTH cli_swift and app_swift.
-      phase3-binary/*|test/fixtures/*|testdata/*|\
+      # Shared sources imported by phase3-binary/app/project.yml, dist/install.sh
+      # and recovery tests run in malibu-app-tests, shared cross-language fixtures
+      # read by both CLI tests and MalibuTests (test/fixtures/*, testdata/*), plus
+      # workflow, Makefile, .gitattributes, and this detector: run BOTH cli_swift
+      # and app_swift. test-ci-detect-changed-paths.sh parses project.yml to verify
+      # every ../Sources/* and ../dist/* import stays covered here.
+      phase3-binary/Sources/MalibuIPCProtocol/*|\
+      phase3-binary/Sources/macprovider-cli/WarmSetConfigText.swift|\
+      phase3-binary/Sources/MacProviderCore/LocalUsageStore.swift|\
+      phase3-binary/Sources/MacProviderCore/LocalAPIKeyStore.swift|\
+      phase3-binary/Sources/MacProviderCore/EHBP/*|\
+      phase3-binary/dist/*|test/fixtures/*|testdata/*|\
       Makefile|.gitattributes|.github/workflows/ci.yml|\
       scripts/ci-detect-changed-paths.sh)
         cli_swift=true
         app_swift=true
         matched_cli_swift=$((matched_cli_swift + 1))
         matched_app_swift=$((matched_app_swift + 1))
+        hit_swift=1 ;;
+      # Remaining phase3-binary paths (routine CLI sources, CLI tests, Package.swift,
+      # Package.resolved, catalog): run cli_swift only; Malibu.app does not import them.
+      phase3-binary/*)
+        cli_swift=true
+        matched_cli_swift=$((matched_cli_swift + 1))
         hit_swift=1 ;;
       # CLI-only Swift fixtures, harnesses, and scripts: run cli_swift jobs
       # (swift-test-shard, swift-journeys, swift-package-lock). Keep this list
@@ -203,7 +227,7 @@ classify() {
       scripts/lab/1690-m6/testdata/*|scripts/lab/dsv4/dsv4-dspark-requests.json|\
       scripts/lab/cb-studio/gemma4-12b-mtp/*|\
       scripts/lab/privacy-class-beta/extract-primary-evidence.py|\
-      scripts/ci-swift-test-shard.py|\
+      scripts/ci-swift-test-shard.py|scripts/ci-spm-mtime-cache.py|\
       scripts/test-malibu-sparkle-generator-integration.sh|\
       scripts/test-malibu-sparkle-validator-integration.sh|\
       scripts/generate-malibu-appcast.sh|\
@@ -225,18 +249,21 @@ classify() {
       matched_swift=$((matched_swift + 1))
     fi
     case "$f" in
-      # Gate swift-package-lock's 16-minute macOS Release compile fail-closed
-      # (ADR-004, #2739): skip ONLY when no CLI source/manifest/lock/workflow/
-      # unknown path changed (e.g. app-only or phase3-binary/Tests/*-only PRs).
-      # ANY change to phase3-binary/Sources/*, Package.swift, Package.resolved,
-      # other non-app/non-test phase3-binary/*, build/workflow/lock files, or
-      # unknown paths triggers release_compile=true.
-      phase3-binary/app/*|phase3-binary/Tests/*) : ;;
-      phase3-binary/*|Makefile|.gitattributes|.github/workflows/ci.yml|\
+      # Gate swift-package-lock's 18-minute macOS Release compile on PRs:
+      # run on Package.swift / Package.resolved, CLI entry / LAB-isolation /
+      # version-staging files, build/workflow/lock scripts, and unknown paths.
+      # Routine CLI PRs run fast locked resolve (~1m) on PR and full `-c release`
+      # compile on `push` to `main` (and release tags).
+      phase3-binary/Package.swift|phase3-binary/Package.resolved|\
+      phase3-binary/Sources/macprovider-cli/MacProviderCLI.swift|\
+      phase3-binary/Sources/macprovider-cli/CoordinatorClient.swift|\
+      phase3-binary/Sources/*NativeMTP*|phase3-binary/Sources/*/*NativeMTP*|\
+      phase3-binary/Sources/*Lab*|phase3-binary/Sources/*/*Lab*|\
+      Makefile|.gitattributes|.github/workflows/ci.yml|\
       scripts/ci-detect-changed-paths.sh|scripts/verify-swift-package-lock.sh)
         release_compile=true
         matched_release_compile=$((matched_release_compile + 1)) ;;
-      docs/*|ops/*|specs/*|schemas/*|security/*|scripts/*|test/*|testdata/*|*.md) : ;;
+      phase3-binary/*|docs/*|ops/*|specs/*|schemas/*|security/*|scripts/*|test/*|testdata/*|*.md) : ;;
       *)
         release_compile=true
         matched_release_compile=$((matched_release_compile + 1)) ;;
