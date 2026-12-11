@@ -143,6 +143,26 @@ class SwiftTestShardTests(unittest.TestCase):
 
             self.assertEqual(sorted(M.ran_tests(merged)), sorted([self.alpha, self.receipt]))
 
+    def test_heavy_classes_spread_across_different_shards(self):
+        tests = [
+            "macprovider_cliTests.CoordinatorClientTests/testA",
+            "macprovider_cliTests.IncrementalOutputFilterTests/testB",
+            "macprovider_cliTests.AutoUpdateTests/testC",
+            "macprovider_cliTests.ContinuousBatchSchedulerTests/testD",
+            "macprovider_cliTests.IncrementalOutputFilterTokenizerFixtureTests/testE",
+            "macprovider_cliTests.SmallA/test1",
+            "macprovider_cliTests.SmallB/test2",
+        ]
+        _, shards = M.partition(tests, 4)
+        top4 = {
+            "macprovider_cliTests.CoordinatorClientTests",
+            "macprovider_cliTests.IncrementalOutputFilterTests",
+            "macprovider_cliTests.AutoUpdateTests",
+            "macprovider_cliTests.ContinuousBatchSchedulerTests",
+        }
+        owners = [i for i, shard in enumerate(shards) if top4.intersection(shard)]
+        self.assertEqual(len(owners), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

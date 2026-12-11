@@ -22,6 +22,32 @@ import xml.etree.ElementTree as ET
 
 SERIAL_CLASSES = frozenset({"macprovider_cliTests.ReceiptPerfTests"})
 
+# Measured cumulative test CPU seconds on macos-26 runners so greedy LPT
+# partitioning spreads slow suites evenly across shards instead of balancing
+# purely by test count (which previously piled several 100s–300s suites into
+# one shard). Unlisted classes fall back to an estimate from their test count.
+CLASS_WEIGHT_SECONDS = {
+    "macprovider_cliTests.CoordinatorClientTests": 298.0,
+    "macprovider_cliTests.IncrementalOutputFilterTests": 236.0,
+    "macprovider_cliTests.AutoUpdateTests": 213.0,
+    "macprovider_cliTests.ContinuousBatchSchedulerTests": 187.0,
+    "macprovider_cliTests.AutotuneRecommendTests": 179.0,
+    "macprovider_cliTests.ExpiredPreparedHandoffRecoveryTests": 124.0,
+    "macprovider_cliTests.IncrementalOutputFilterTokenizerFixtureTests": 109.0,
+    "macprovider_cliTests.PagedKVRuntimeBridgeTests": 76.0,
+    "macprovider_cliTests.CandidateProviderRunnerTests": 75.0,
+    "macprovider_cliTests.ProviderStatusTests": 70.0,
+    "macprovider_cliTests.ServingKnobsConfigTests": 69.0,
+    "macprovider_cliTests.Stage1IteratorTests": 65.0,
+    "macprovider_cliTests.KVDiskCacheStoreTests": 65.0,
+    "macprovider_cliTests.ServeCommandTests": 62.0,
+    "macprovider_cliTests.NativeMTPAdmissionSidecarTests": 60.0,
+}
+
+
+def class_weight(cls, test_count):
+    return CLASS_WEIGHT_SECONDS.get(cls, max(1.0, test_count * 0.45))
+
 
 def list_tests():
     out = subprocess.run(
@@ -42,11 +68,16 @@ def partition(tests, total):
     for t in tests:
         by_class.setdefault(t.split("/", 1)[0], []).append(t)
     shards = [[] for _ in range(total)]
-    loads = [0] * total
-    for cls in sorted(by_class, key=lambda c: (-len(by_class[c]), c)):
-        i = min(range(total), key=lambda k: (loads[k], k))
+    loads = [0.0] * total
+    counts = [0] * total
+    for cls in sorted(
+        by_class,
+        key=lambda c: (-class_weight(c, len(by_class[c])), -len(by_class[c]), c),
+    ):
+        i = min(range(total), key=lambda k: (loads[k], counts[k], k))
         shards[i].append(cls)
-        loads[i] += len(by_class[cls])
+        loads[i] += class_weight(cls, len(by_class[cls]))
+        counts[i] += len(by_class[cls])
     return by_class, shards
 
 

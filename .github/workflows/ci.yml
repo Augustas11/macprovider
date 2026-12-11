@@ -147,14 +147,14 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Go for the Tier-2 signature verifier
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && matrix.shard != 'deploy' }}
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version: '1.26.11'
           cache: false
 
       - name: Seal the Tier-2 verifier toolchain
-        if: ${{ steps.gate.outputs.run == 'true' }}
+        if: ${{ steps.gate.outputs.run == 'true' && matrix.shard != 'deploy' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -171,13 +171,15 @@ jobs:
         run: make test-dist-${{ matrix.shard }}
 
   swift-test-shard:
-    # The XCTest suite split into two parallel shards so all five macOS CI jobs
-    # (2 test shards + swift-journeys + malibu-app-tests + swift-package-lock)
-    # fit inside GitHub's 5-runner macOS concurrency pool with zero queueing.
-    # scripts/ci-swift-test-shard.py fails if the partition leaves any listed
-    # test unassigned or if a shard's run does not contain exactly its assigned
-    # tests. Aggregated into `phase3-binary (swift test)`.
-    name: phase3-binary (swift test shard ${{ matrix.shard }}/2)
+    # The XCTest suite split into four weight-balanced parallel shards. On
+    # routine CLI-only PRs, app_swift=false skips malibu-app-tests and
+    # swift-package-lock finishes in ~1.5m, so 4 test shards + swift-journeys
+    # occupy 5 macOS runners. On rarer shared CLI+App PRs (up to 7 macOS jobs),
+    # 1-2 jobs queue briefly behind the 5-runner pool, which is still faster
+    # than 2-shard 18m runs. scripts/ci-swift-test-shard.py fails if the
+    # partition leaves any listed test unassigned or if a shard's run does not
+    # contain exactly its assigned tests. Aggregated into `phase3-binary (swift test)`.
+    name: phase3-binary (swift test shard ${{ matrix.shard }}/4)
     # Runner label is per job; the macOS/Xcode bump is a one-line edit here.
     runs-on: macos-26
     timeout-minutes: 60
@@ -189,7 +191,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -210,21 +212,28 @@ jobs:
       - name: Restore SwiftPM cache
         id: spm-cache
         # Pinned to actions/cache v4.2.2 (restore half; shard 1 saves below).
-        # Keyed by dependencies only: a checkout gives our own files new
-        # modification times, so they are compiled again either way. Never fall
-        # back across Xcode toolchains ("module compiled with Swift X cannot be imported").
+        # Falls back to the legacy spm- prefix on first v2 miss to avoid a cold
+        # dependency rebuild. Never fall back across Xcode toolchains.
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-v2-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
           restore-keys: |
+            spm-v2-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
+
+      - name: Restore cached source mtimes for incremental SwiftPM build
+        run: python3 scripts/ci-spm-mtime-cache.py restore phase3-binary phase3-binary/.build/.ci-source-mtimes.json
 
       - name: Build Swift tests
         id: build
         working-directory: phase3-binary
         timeout-minutes: 35
         run: swift build --build-tests
+
+      - name: Record source mtimes for SwiftPM cache
+        if: ${{ always() && matrix.shard == 1 && steps.build.outcome == 'success' && steps.spm-cache.outputs.cache-hit != 'true' }}
+        run: python3 scripts/ci-spm-mtime-cache.py record phase3-binary phase3-binary/.build/.ci-source-mtimes.json
 
       - name: Save SwiftPM cache
         # Saved once per dependency set; pr-cache-cleanup deletes it when the PR closes.
@@ -234,12 +243,12 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-v2-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
 
-      - name: Run Swift test shard ${{ matrix.shard }}/2
+      - name: Run Swift test shard ${{ matrix.shard }}/4
         working-directory: phase3-binary
         timeout-minutes: 20
-        run: python3 -u ../scripts/ci-swift-test-shard.py --shard ${{ matrix.shard }} --total 2 --xunit shard-xunit.xml
+        run: python3 -u ../scripts/ci-swift-test-shard.py --shard ${{ matrix.shard }} --total 4 --xunit shard-xunit.xml
 
       # Retain the xUnit output even for a failing test shard. The artifact
       # metadata binds the ZIP to this Actions run and checked-out source SHA.
@@ -299,9 +308,13 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: phase3-binary/.build
-          key: spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
+          key: spm-v2-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-${{ hashFiles('phase3-binary/Package.resolved', 'phase3-binary/Package.swift') }}
           restore-keys: |
+            spm-v2-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
             spm-${{ runner.os }}-xcode-${{ steps.xcode.outputs.hash }}-
+
+      - name: Restore cached source mtimes for incremental SwiftPM build
+        run: python3 scripts/ci-spm-mtime-cache.py restore phase3-binary phase3-binary/.build/.ci-source-mtimes.json
 
       - name: Run BYOM CLI onboarding E2E (hermetic)
         # #1381 F8: this hermetic harness (fake Ollama loopback + in-process
@@ -458,10 +471,11 @@ jobs:
     # malibu-app-tests (#2739). ci-required treats a skip as a pass only when
     # cli_swift is false. Must use the pinned Xcode 26.6 — the default
     # Xcode.app on macos-26 floats and can resolve a different graph, hiding
-    # the #1360 incomplete-lock failure. Dropped on main pushes (branch
-    # protection already enforces pull_request CI); still runs on version-only
-    # staging PRs to verify the Release build (#2594).
-    if: ${{ github.event_name != 'push' && needs.changes.outputs.cli_swift == 'true' }}
+    # the #1360 incomplete-lock failure. Runs fast locked resolve (~1m) on
+    # routine CLI PRs; runs full `-c release` compile on main pushes,
+    # Package.swift/Package.resolved edits, CLI entry/LAB-isolation edits, and
+    # version-only staging PRs.
+    if: ${{ needs.changes.outputs.cli_swift == 'true' }}
     steps:
       - name: Checkout
         # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
@@ -484,7 +498,7 @@ jobs:
 
       - name: Restore SwiftPM Release cache
         id: spm-release-cache
-        if: ${{ needs.changes.outputs.release_compile != 'false' }}
+        if: ${{ github.event_name == 'push' || needs.changes.outputs.release_compile != 'false' }}
         # Pinned to actions/cache v4.2.2 (restore half; saved below on a miss).
         # The `spm-release-` prefix keeps this Release scratch path apart from
         # the debug `spm-` .build cache of the swift test shards; neither key
@@ -499,11 +513,10 @@ jobs:
       # Compile ordinary SwiftPM Release registration without overriding dependency
       # macro flags. Signing and canonical dist/package.sh packaging remain
       # release gates; this compile/isolation check does not prove either.
-      # Gated on release_compile (fail-closed: runs unless explicitly 'false')
-      # so routine CLI PRs verify Package.resolved without a 16-min Release build (#2739).
+      # Runs on main pushes and whenever release_compile != 'false' on PRs.
       - name: Compile SwiftPM Release qualification command isolation
         id: release-build
-        if: ${{ needs.changes.outputs.release_compile != 'false' }}
+        if: ${{ github.event_name == 'push' || needs.changes.outputs.release_compile != 'false' }}
         working-directory: phase3-binary
         timeout-minutes: 45
         run: |
@@ -540,7 +553,7 @@ jobs:
       - name: Save SwiftPM Release cache
         # Only after the Release compile and isolation check succeeded, and only
         # on a miss, so a broken or partial scratch path is never cached.
-        if: ${{ always() && needs.changes.outputs.release_compile != 'false' && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
+        if: ${{ always() && (github.event_name == 'push' || needs.changes.outputs.release_compile != 'false') && steps.release-build.outcome == 'success' && steps.spm-release-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/native-mtp-release-compile
@@ -713,26 +726,28 @@ jobs:
             esac
           }
 
-          # macOS jobs are dropped on pushes to main (branch protection already
-          # enforces pull_request CI before merge).
+          # swift-tests and swift-journeys are dropped on pushes to main (branch
+          # protection enforces pull_request CI before merge). swift-package-lock
+          # still runs on main pushes when cli_swift=true to verify the full
+          # `-c release` compile post-merge.
           if [ "$EVENT_NAME" = "push" ]; then
-            SWIFT_GATE=false
-            CLI_SWIFT_GATE=false
+            SWIFT_FULL_GATE=false
+            CLI_SWIFT_FULL_GATE=false
+          else
+            # swift-tests runs when not a main push, swift (cli or app) changed, and neither fast-path is active.
+            case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+              true/false/false) SWIFT_FULL_GATE=true ;;
+              false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SWIFT_FULL_GATE=false ;;
+              *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
+            esac
+
+            # swift-journeys runs when not a main push, cli_swift changed, and neither fast-path is active.
+            case "$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+              true/false/false) CLI_SWIFT_FULL_GATE=true ;;
+              false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) CLI_SWIFT_FULL_GATE=false ;;
+              *) CLI_SWIFT_FULL_GATE="malformed:$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
+            esac
           fi
-
-          # swift-tests runs when not a main push, swift (cli or app) changed, and neither fast-path is active.
-          case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
-            true/false/false) SWIFT_FULL_GATE=true ;;
-            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SWIFT_FULL_GATE=false ;;
-            *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
-          esac
-
-          # swift-journeys runs when not a main push, cli_swift changed, and neither fast-path is active.
-          case "$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
-            true/false/false) CLI_SWIFT_FULL_GATE=true ;;
-            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) CLI_SWIFT_FULL_GATE=false ;;
-            *) CLI_SWIFT_FULL_GATE="malformed:$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
-          esac
 
           require_success "detect changed paths" "$CHANGES_RESULT"
           # Each dist shard skips its own steps on an explicit detector false
