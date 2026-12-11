@@ -728,25 +728,24 @@ jobs:
           # protection enforces pull_request CI before merge). swift-package-lock
           # still runs on main pushes when cli_swift=true to verify the full
           # `-c release` compile post-merge.
-          LOCK_GATE="$CLI_SWIFT_GATE"
           if [ "$EVENT_NAME" = "push" ]; then
-            SWIFT_GATE=false
-            CLI_SWIFT_GATE=false
+            SWIFT_FULL_GATE=false
+            CLI_SWIFT_FULL_GATE=false
+          else
+            # swift-tests runs when not a main push, swift (cli or app) changed, and neither fast-path is active.
+            case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+              true/false/false) SWIFT_FULL_GATE=true ;;
+              false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SWIFT_FULL_GATE=false ;;
+              *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
+            esac
+
+            # swift-journeys runs when not a main push, cli_swift changed, and neither fast-path is active.
+            case "$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
+              true/false/false) CLI_SWIFT_FULL_GATE=true ;;
+              false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) CLI_SWIFT_FULL_GATE=false ;;
+              *) CLI_SWIFT_FULL_GATE="malformed:$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
+            esac
           fi
-
-          # swift-tests runs when not a main push, swift (cli or app) changed, and neither fast-path is active.
-          case "$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
-            true/false/false) SWIFT_FULL_GATE=true ;;
-            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) SWIFT_FULL_GATE=false ;;
-            *) SWIFT_FULL_GATE="malformed:$SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
-          esac
-
-          # swift-journeys runs when not a main push, cli_swift changed, and neither fast-path is active.
-          case "$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" in
-            true/false/false) CLI_SWIFT_FULL_GATE=true ;;
-            false/false/false|false/true/false|false/false/true|true/true/false|true/false/true) CLI_SWIFT_FULL_GATE=false ;;
-            *) CLI_SWIFT_FULL_GATE="malformed:$CLI_SWIFT_GATE/$VERSION_ONLY_GATE/$CATALOG_ONLY_GATE" ;;
-          esac
 
           require_success "detect changed paths" "$CHANGES_RESULT"
           # Each dist shard skips its own steps on an explicit detector false
@@ -755,7 +754,7 @@ jobs:
           require_success "spec-index" "$SPEC_INDEX_RESULT"
           require_success "catalog matches malibu-core" "$CATALOG_PROVENANCE_RESULT"
           allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_FULL_GATE"
-          allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$LOCK_GATE"
+          allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$CLI_SWIFT_GATE"
           allow_skip "phase3-binary (BYOM journeys, Sparkle)" "$SWIFT_JOURNEYS_RESULT" "$CLI_SWIFT_FULL_GATE"
 
           exit "$failed"
