@@ -485,6 +485,30 @@ setup_catalog_plus_code() {
 }
 assert_detect "catalog + script edit (fail open)" setup_catalog_plus_code true true "catalog_only=false"
 
+# A catalog sync from malibu-core bumps the source pin with the trees.
+setup_catalog_sync_with_source_pin() {
+  mkdir -p phase3-binary/catalog/autotune phase3-binary/dist/static
+  echo '{}' >phase3-binary/catalog/autotune/release.json
+  echo '{}' >phase3-binary/dist/static/rate-card.json
+  printf '%040d\n' 1 >phase3-binary/catalog/malibu-core-source.txt
+  commit_all base >/dev/null; git rev-parse HEAD
+  echo '{"v":2}' >phase3-binary/catalog/autotune/release.json
+  echo '{"v":2}' >phase3-binary/dist/static/rate-card.json
+  printf '%040d\n' 2 >phase3-binary/catalog/malibu-core-source.txt
+  commit_all sync >/dev/null
+}
+assert_detect "catalog sync + malibu-core source pin" setup_catalog_sync_with_source_pin true true "catalog_only=true version_only=false"
+
+# The pin alone is not a catalog release: no catalog file changed.
+setup_source_pin_only() {
+  mkdir -p phase3-binary/catalog
+  printf '%040d\n' 1 >phase3-binary/catalog/malibu-core-source.txt
+  commit_all base >/dev/null; git rev-parse HEAD
+  printf '%040d\n' 2 >phase3-binary/catalog/malibu-core-source.txt
+  commit_all pin >/dev/null
+}
+assert_detect "malibu-core source pin alone (fail open)" setup_source_pin_only true true "catalog_only=false"
+
 # FAIL OPEN: an unresolvable base leaves every gate true (and version_only=false).
 setup_fail_open() {
   mkdir -p scripts; echo x >scripts/a.sh

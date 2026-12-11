@@ -621,6 +621,31 @@ jobs:
         if: ${{ needs.changes.outputs.dist == 'false' || needs.changes.outputs.version_only == 'true' }}
         run: python3 -m unittest -v scripts.tests.test_spec_governance scripts.tests.test_spec_pr_declaration scripts.tests.test_byom_contract_lock scripts.tests.test_buyer_paid_path_journey_result scripts.tests.test_trusted_pool_external_runtime_journey_result scripts.tests.test_trusted_pool_model_journey_result scripts.tests.test_local_consumer_endpoint_evidence_capture scripts.tests.test_local_consumer_endpoint_journey_result
 
+  catalog-provenance:
+    name: catalog matches malibu-core
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # MalibuAI/malibu-core owns the signed catalog. The CLI release bakes this
+    # repo's copy (phase3-binary/catalog/autotune, phase3-binary/dist/static),
+    # so every PR and main push must hold a byte-identical copy of the
+    # malibu-core commit named in phase3-binary/catalog/malibu-core-source.txt.
+    # Not path-gated: one shallow fetch, well under a minute.
+    steps:
+      - name: Checkout
+        # Pinned to actions/checkout v6 (df4cb1c0). Re-resolve deliberately
+        # when upgrading the action rather than trusting a mutable tag.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Compare the catalog copy with malibu-core
+        # The token only lifts the API rate limit for the public compare read
+        # (the sha must be on malibu-core main); the script sends it to
+        # https://api.github.com/ only and never across a redirect.
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 scripts/check-catalog-matches-malibu-core.py
+
   ci-required:
     name: ci-required
     runs-on: ubuntu-latest
@@ -632,6 +657,7 @@ jobs:
       - swift-journeys
       - swift-package-lock
       - spec-index
+      - catalog-provenance
     if: always()
     steps:
       - name: Require all CI jobs
@@ -648,6 +674,7 @@ jobs:
           SWIFT_JOURNEYS_RESULT: ${{ needs.swift-journeys.result }}
           SWIFT_PACKAGE_LOCK_RESULT: ${{ needs.swift-package-lock.result }}
           SPEC_INDEX_RESULT: ${{ needs.spec-index.result }}
+          CATALOG_PROVENANCE_RESULT: ${{ needs.catalog-provenance.result }}
         run: |
           set -euo pipefail
 
@@ -712,6 +739,7 @@ jobs:
           # and then reports success, so the matrix must always succeed.
           require_success "deploy tooling (check-deploy-config gate), all shards" "$DIST_TOOLING_RESULT"
           require_success "spec-index" "$SPEC_INDEX_RESULT"
+          require_success "catalog matches malibu-core" "$CATALOG_PROVENANCE_RESULT"
           allow_skip "phase3-binary (swift test)" "$SWIFT_TESTS_RESULT" "$SWIFT_FULL_GATE"
           allow_skip "phase3-binary (locked SwiftPM resolve)" "$SWIFT_PACKAGE_LOCK_RESULT" "$CLI_SWIFT_GATE"
           allow_skip "phase3-binary (BYOM journeys, Sparkle)" "$SWIFT_JOURNEYS_RESULT" "$CLI_SWIFT_FULL_GATE"

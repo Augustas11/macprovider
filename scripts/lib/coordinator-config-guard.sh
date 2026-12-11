@@ -5,7 +5,7 @@
 # /etc/macprovider/coordinator.pearl-overlays.yaml (or SIGHUPs the coordinator
 # after such a write) must, for its whole read-modify-write + HUP:
 #   1. hold the Pearl lock set in lease order: the updater lock
-#      (/run/lock/macprovider-pearl-updater.lock) THEN the coordinator deploy
+#      (/run/lock/malibu-station-updater.lock) THEN the coordinator deploy
 #      lock (<install_root>/.coordinator-deploy.lock) — ccg_take_lock_set; and
 #   2. refuse while a pricing transaction journal (<install_root>/.pricing-txn)
 #      exists — ccg_refuse_if_pricing_txn.
@@ -64,13 +64,13 @@ ccg_refuse_if_pricing_txn() {
 #   order. wait_seconds 0 (default) = flock -n; otherwise flock -w. The locks
 #   stay held until the calling shell exits (children inherit fds 8 and 9).
 #   Returns 1 when a lock is busy or unsafe. Scripts that already hold the lock
-#   set (deploy-pearl-vps.sh's lease, the content lane's lease runner) must not
+#   set (deploy-station-vps.sh's lease, the content lane's lease runner) must not
 #   call this: a second open file description would conflict with their own.
 ccg_take_lock_set() {
   ccg_lock_root=${1:?ccg_take_lock_set: install root required}
   ccg_lock_wait=${2:-0}
   case "$ccg_lock_wait" in ""|*[!0-9]*) printf 'ccg_take_lock_set: wait must be whole seconds\n' >&2; return 2 ;; esac
-  ccg_updater_lock=${MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE:-/run/lock/macprovider-pearl-updater.lock}
+  ccg_updater_lock=${MACPROVIDER_GLOBAL_DEPLOY_LOCK_FILE:-/run/lock/malibu-station-updater.lock}
   ccg_deploy_lock=${MACPROVIDER_DEPLOY_LOCK_FILE:-${ccg_lock_root%/}/.coordinator-deploy.lock}
   ccg_flock=${MACPROVIDER_FLOCK:-flock}
   command -v "$ccg_flock" >/dev/null 2>&1 || { printf 'refusing: flock is unavailable\n' >&2; return 1; }

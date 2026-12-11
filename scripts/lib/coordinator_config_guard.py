@@ -7,7 +7,7 @@ deploy lock) across its read-modify-write + HUP, and refuses while the pricing
 transaction journal <install_root>/.pricing-txn exists.
 
 Installed on Pearl at /usr/local/share/macprovider/scripts/coordinator_config_guard.py
-by ops/pearl-updater/install-pearl-updater.sh; the updater and the Tier-2
+by ops/station-updater/install-station-updater.sh; the updater and the Tier-2
 enforcement watchdog load it from there. Standard library only.
 """
 
@@ -25,7 +25,7 @@ PRICING_TXN_NAME = ".pricing-txn"
 # behind (the resolver was killed) is still a live pricing transaction.
 PRICING_TXN_HELD_PREFIX = PRICING_TXN_NAME + ".conflict-held."
 DEPLOY_LOCK_NAME = ".coordinator-deploy.lock"
-UPDATER_LOCK_PATH = Path("/run/lock/macprovider-pearl-updater.lock")
+UPDATER_LOCK_PATH = Path("/run/lock/malibu-station-updater.lock")
 EX_REFUSED = 75
 EX_PRE_START_JOURNAL = 76
 

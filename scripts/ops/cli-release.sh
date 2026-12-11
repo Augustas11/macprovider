@@ -168,7 +168,7 @@ registrations_remote() {
 # Pearl layout for the coordinator.yaml edits (defaults: production).
 PEARL_INSTALL_ROOT="${PEARL_INSTALL_ROOT:-/opt/macprovider}"
 PEARL_CONFIG_GUARD="${PEARL_CONFIG_GUARD:-/usr/local/share/macprovider/scripts/coordinator_config_guard.py}"
-PEARL_UPDATER_LOCK="${PEARL_UPDATER_LOCK:-/run/lock/macprovider-pearl-updater.lock}"
+PEARL_UPDATER_LOCK="${PEARL_UPDATER_LOCK:-/run/lock/malibu-station-updater.lock}"
 PEARL_BACKUP_ROOT="${PEARL_BACKUP_ROOT:-/root/macprovider-backups}"
 # The provider listener (:8444, what nginx serves as public /healthz) reports
 # the compatibility policy; the buyer listener's /healthz (:8443) does not.

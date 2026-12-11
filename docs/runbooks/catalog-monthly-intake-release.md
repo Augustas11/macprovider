@@ -1,5 +1,13 @@
 # Catalog monthly intake release runbook (SPEC-023 §16, BYOM v0.2 slice 5)
 
+> **Release cutting moved to MalibuAI/malibu-core.** Steps 3 to 5 (writing
+> `intake-decision.json` and cutting the release) now run in malibu-core,
+> which owns the signed autotune catalog; start from its
+> [catalog release decision tree](https://github.com/MalibuAI/malibu-core/blob/main/docs/runbooks/catalog-release-decision-tree.md).
+> This repo only carries a byte-identical copy of a malibu-core catalog commit,
+> enforced by CI job `catalog matches malibu-core`. The buyer-UX conformance
+> section (2a) is kept here because `scripts/ops/catalog-activate.sh` links to it.
+
 This is the §16.5 cadence runbook: once a month, evaluate the three intake
 signals, decide which keys enter `listed` or go straight to
 `recommendable` (and which `listed` keys are promoted), write the §16.8 `intake-decision.json`, and cut the release with

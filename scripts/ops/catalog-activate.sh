@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Catalog / continuous-batching / native-MTP activation entry point.
 #
+# FROZEN (2026-12-11): MalibuAI/malibu-core owns the signed catalog and its
+# activation; run malibu-core's scripts/ops/catalog-activate.sh. Here only the
+# read-only modes remain: status, next (print only) and _gateway-proof without
+# --reserve-runner (cli-release.sh's canary proof). next --run, next --done,
+# next --until-manual, advance and every other internal step refuse (exit 3)
+# before touching Pearl.
+#
 # Usage:
 #   scripts/ops/catalog-activate.sh status          read-only; one JSON object on stdout,
 #                                                   human summary on stderr
@@ -14,7 +21,7 @@
 #
 # Order (docs/runbooks/native-mtp-enablement.md steps 5, 8, 9;
 # docs/runbooks/pearl-coordinator-rollout.md "Catalog activation";
-# docs/runbooks/catalog-release-decision-tree.md "Content lane"):
+# MalibuAI/malibu-core docs/runbooks/catalog-release-decision-tree.md "Content lane"):
 #   1 catalog_verify          committed release passes catalog-release.py verify;
 #                             a native-bound release's self-test bank names its release_id;
 #                             blocked without running verify while HEAD is behind origin/main
@@ -120,7 +127,7 @@ usage() { sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed -e '$d' -e
 AUTOTUNE="phase3-binary/catalog/autotune"
 MTP_DOC="docs/runbooks/native-mtp-enablement.md"
 ROLLOUT_DOC="docs/runbooks/pearl-coordinator-rollout.md"
-TREE_DOC="docs/runbooks/catalog-release-decision-tree.md"
+TREE_DOC="https://github.com/MalibuAI/malibu-core/blob/main/docs/runbooks/catalog-release-decision-tree.md"
 REVOCATION_BATCH_DAYS="${NATIVE_MTP_REVOCATION_DAYS:-14}"
 QWEN_NATIVE_MODEL=qwen/qwen3.6-35b-a3b
 BUC_FILE="$AUTOTUNE/buyer-ux-conformance.json"
@@ -2043,5 +2050,21 @@ internal() {
     *) usage >&2; exit 2 ;;
   esac
 }
+
+
+# Frozen in favor of MalibuAI/malibu-core (see the header): refuse every mode
+# that could write to Pearl or record train progress; keep read-only reporting.
+catalog_activation_frozen() {
+  refuse "frozen: catalog activation runs from MalibuAI/malibu-core scripts/ops/catalog-activate.sh"
+}
+case "${1:-status}" in
+  -h|--help|help) ;;
+  status) log "frozen: read-only report; activate from MalibuAI/malibu-core scripts/ops/catalog-activate.sh" ;;
+  next)
+    [ "$#" -eq 1 ] || catalog_activation_frozen
+    log "frozen: read-only report; activate from MalibuAI/malibu-core scripts/ops/catalog-activate.sh" ;;
+  _gateway-proof) [ "$#" -eq 1 ] || catalog_activation_frozen ;;
+  *) catalog_activation_frozen ;;
+esac
 
 ops_main "$@"

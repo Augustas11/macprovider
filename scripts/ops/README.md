@@ -1,5 +1,7 @@
 # Ops entry points
 
+> **Catalog lane moved to MalibuAI/malibu-core (2026-12-11).** Cutting, signing, renewing, revocation publishing and activation run from malibu-core's `scripts/catalog-content-release.sh`, `scripts/renew-autotune-static-feed.sh`, `scripts/resign-autotune-static.sh`, `scripts/publish-native-mtp-revocations.sh` and `scripts/ops/catalog-activate.sh`; the copies here refuse to run (`catalog-activate.sh` keeps only the read-only `status` and `next` and the `_gateway-proof` that `cli-release.sh` runs). Start from the [catalog release decision tree](https://github.com/MalibuAI/malibu-core/blob/main/docs/runbooks/catalog-release-decision-tree.md).
+
 Agents run these scripts for live work. They do not assemble release, deploy or
 restart commands by hand. Each script encodes the order of its runbook and does
 not add steps of its own:
@@ -412,7 +414,7 @@ PEARL_COORDINATOR_METRICS_URL=http://127.0.0.1:8444/metrics
 PEARL_RELEASE_IDENTITY_OWNER=root PEARL_RELEASE_IDENTITY_GROUP=macprovider
 PEARL_INSTALL_ROOT=/opt/macprovider PEARL_BACKUP_ROOT=/root/macprovider-backups
 PEARL_CONFIG_GUARD=/usr/local/share/macprovider/scripts/coordinator_config_guard.py
-PEARL_UPDATER_LOCK=/run/lock/macprovider-pearl-updater.lock
+PEARL_UPDATER_LOCK=/run/lock/malibu-station-updater.lock
 PEARL_CONNECTION_EVENTS_DB=/var/lib/macprovider/provider_connection_events.db
 PEARL_COORDINATOR_HEALTHZ_URL=http://127.0.0.1:8444/healthz  # provider listener; :8443 lacks the policy
 PEARL_PRIVACY_METADATA_DIR=/opt/macprovider/privacy-release-identities

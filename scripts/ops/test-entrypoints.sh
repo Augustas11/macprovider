@@ -1591,25 +1591,18 @@ runner_doc='{"targets": [{"provider_id": "mp-other0001", "model": "m", "slots": 
 printf '%s\n' "$runner_doc" > "$runner_dir/targets.json"
 printf '%s\n' "$runner_dir/targets.json" > "$tmp/svc/runner_targets_path"
 runner_env() { RUNNER_STUDIO_PROVIDER_PREFIX=mp-studio01 PEARL_RUNNER_TARGETS="$runner_dir/targets.json" PEARL_RUNNER_RESERVE_DIR="$runner_dir/reserve" "$@"; }
+# Frozen in favor of MalibuAI/malibu-core: the reserved proof refuses before it
+# pauses the runner, even with the entry-point environment next --run sets.
 runner_env run_rc 3 "reserved proof refused outside next --run" scripts/ops/catalog-activate.sh _gateway-proof --reserve-runner
-expect_err "runs only from"
+expect_err "frozen: catalog activation runs from MalibuAI/malibu-core"
 if [ ! -e "$tmp/svc/runner-actions" ]; then ok; else bad "refused reserved proof touched the runner"; fi
 printf 'move' > "$tmp/svc/mode"
-MACPROVIDER_OPS_ENTRYPOINT=1 MACPROVIDER_OPS_OWNER=test-owner runner_env run_rc 0 "reserved proof passes with the Studio target paused" \
+MACPROVIDER_OPS_ENTRYPOINT=1 MACPROVIDER_OPS_OWNER=test-owner runner_env run_rc 3 "reserved proof refused (frozen) under the entry point" \
   scripts/ops/catalog-activate.sh _gateway-proof --reserve-runner
-if [ -f "$tmp/state/catalog-$R/gateway_proof.json" ]; then ok; else bad "reserved proof wrote no marker"; fi
-if [ "$(cat "$runner_dir/targets.json")" = "$runner_doc" ]; then ok; else bad "reserved proof did not restore the runner targets"; fi
-if [ "$(grep -c . "$tmp/svc/runner_loaded.log")" = 2 ] && ! head -n1 "$tmp/svc/runner_loaded.log" | grep -q mp-studio01 &&
-   head -n1 "$tmp/svc/runner_loaded.log" | grep -q mp-other0001 && tail -n1 "$tmp/svc/runner_loaded.log" | grep -q mp-studio01; then ok
-else bad "runner was not paused (Studio only) then restored: $(cat "$tmp/svc/runner_loaded.log")"; fi
-if ! grep -q '^stop$' "$tmp/svc/runner-actions"; then ok; else bad "reserved proof stopped the whole runner"; fi
-rm -f "$tmp/state/catalog-$R/gateway_proof.json"
-printf 'stuck' > "$tmp/svc/mode"
-MACPROVIDER_OPS_ENTRYPOINT=1 MACPROVIDER_OPS_OWNER=test-owner runner_env run_rc 1 "failed reserved proof still restores the runner" \
-  scripts/ops/catalog-activate.sh _gateway-proof --reserve-runner
-expect_err "did not move the target provider"
-if [ "$(cat "$runner_dir/targets.json")" = "$runner_doc" ] && [ ! -e "$runner_dir/reserve/runner-reserve.json" ] &&
-   [ "$(grep -c . "$tmp/svc/runner_loaded.log")" = 4 ]; then ok; else bad "failed reserved proof left the runner paused"; fi
+expect_err "frozen: catalog activation runs from MalibuAI/malibu-core"
+if [ ! -e "$tmp/state/catalog-$R/gateway_proof.json" ]; then ok; else bad "refused reserved proof wrote a marker"; fi
+if [ "$(cat "$runner_dir/targets.json")" = "$runner_doc" ] && [ ! -e "$tmp/svc/runner-actions" ] && [ ! -e "$runner_dir/reserve/runner-reserve.json" ] &&
+   [ ! -s "$tmp/svc/runner_loaded.log" ]; then ok; else bad "refused reserved proof touched the runner"; fi
 rm -f "$tmp/svc/runner_targets_path"
 mv "$tmp/proof-keep.json" "$tmp/state/catalog-$R/gateway_proof.json"
 printf 'greedy-mtp' > "$tmp/svc/mode"
@@ -2046,53 +2039,30 @@ if [ "$(next_field id)" = buyer_ux_conformance ]; then
 else
   bad "conformance is not the next step: $(next_field id) ($(next_field reason))"
 fi
+# Frozen in favor of MalibuAI/malibu-core: status still reports the step, but
+# neither the internal step nor next --run stages the file, edits
+# coordinator.yaml, SIGHUPs or restarts anything on Pearl.
 run_rc 3 "_buyer-ux-conformance refuses outside next --run" scripts/ops/catalog-activate.sh _buyer-ux-conformance "$BUC_SHA"
-expect_err "runs only from"
-
-# The overlay names another file: refused before any change.
-printf 'routing:\n  buyer_ux_conformance_path: /elsewhere.json\n' > "$tmp/pearl/overlay.yaml"
+expect_err "frozen: catalog activation runs from MalibuAI/malibu-core"
 cp "$tmp/pearl/coordinator.yaml" "$tmp/pearl/coordinator.before"
-MACPROVIDER_OPS_OWNER=t run_rc 3 "conformance install refused by a conflicting overlay" scripts/ops/catalog-activate.sh next --run
-expect_err "the overlay sets routing.buyer_ux_conformance_path"
-expect_lock_free
-if cmp -s "$tmp/pearl/coordinator.yaml" "$tmp/pearl/coordinator.before" && [ ! -e "$BUC_DEST" ] && [ ! -e "$BUC_STAGED" ] && [ "$(hups)" = 0 ]; then ok; else bad "conflicting overlay left changes (hups=$(hups))"; fi
-: > "$tmp/pearl/overlay.yaml"
+MACPROVIDER_OPS_ENTRYPOINT=1 MACPROVIDER_OPS_OWNER=t run_rc 3 "_buyer-ux-conformance refuses under the entry point" \
+  scripts/ops/catalog-activate.sh _buyer-ux-conformance "$BUC_SHA"
+expect_err "frozen: catalog activation runs from MalibuAI/malibu-core"
+for mode in "next --run" "next --until-manual" "advance" "next --done buyer_ux_conformance --evidence x"; do
+  # shellcheck disable=SC2086 # mode is a fixed word list
+  MACPROVIDER_OPS_OWNER=t run_rc 3 "conformance install refused (frozen): $mode" scripts/ops/catalog-activate.sh $mode
+  expect_err "frozen: catalog activation runs from MalibuAI/malibu-core"
+  expect_lock_free
+done
+if cmp -s "$tmp/pearl/coordinator.yaml" "$tmp/pearl/coordinator.before" && [ ! -e "$BUC_DEST" ] && [ ! -e "$BUC_STAGED" ] &&
+   [ "$(hups)" = 0 ] && [ "$(restarts)" = 0 ]; then ok; else bad "frozen conformance install changed Pearl (hups=$(hups) restarts=$(restarts))"; fi
+run_rc 0 "conformance status after the refused install" scripts/ops/catalog-activate.sh status
+expect_err "frozen: read-only report"
+if [ "$(state_of buyer_ux_conformance)" = pending ]; then ok; else bad "refused install not pending: $(state_of buyer_ux_conformance)"; fi
 
-# A SIGHUP that does not apply the file: both files restored, SIGHUPed again.
-touch "$tmp/svc/hup_noop"
-MACPROVIDER_OPS_OWNER=t run_rc 3 "conformance install rolled back when the SIGHUP does not apply it" scripts/ops/catalog-activate.sh next --run
-expect_err "a recovery SIGHUP brought back the previous records"
-expect_lock_free
-if cmp -s "$tmp/pearl/coordinator.yaml" "$tmp/pearl/coordinator.before" && [ ! -e "$BUC_DEST" ] && [ ! -e "$BUC_STAGED" ] && [ "$(hups)" = 2 ] && [ "$(restarts)" = 0 ]; then ok; else bad "SIGHUP rollback: hups=$(hups) restarts=$(restarts) dest=$([ -e "$BUC_DEST" ] && echo present || echo absent)"; fi
-rm -f "$tmp/svc/hup_noop" "$tmp/svc/hups"
-
-MACPROVIDER_OPS_OWNER=t run_rc 0 "conformance install with one SIGHUP" scripts/ops/catalog-activate.sh next --run
-expect_lock_free
-if [ "$(buc_key)" = "$BUC_DEST" ] && cmp -s "$BUC_DEST" "$W/phase3-binary/catalog/autotune/buyer-ux-conformance.json" && [ "$(hups)" = 1 ] && [ "$(restarts)" = 0 ] && [ ! -e "$BUC_STAGED" ]; then ok; else bad "SIGHUP install: key=$(buc_key) hups=$(hups) restarts=$(restarts)"; fi
-if grep -q '^  # keep$' "$tmp/pearl/coordinator.yaml" && [ "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o7777)[2:])' "$BUC_DEST")" = 640 ]; then ok; else bad "config comment or file mode not preserved"; fi
-if ls "$PEARL_BACKUP_ROOT" | grep -q -- '-buyer-ux-conformance-'; then ok; else bad "no coordinator.yaml backup"; fi
-run_rc 0 "conformance status after the SIGHUP install" scripts/ops/catalog-activate.sh status
-if [ "$(state_of buyer_ux_conformance)" = "done" ]; then ok; else bad "after SIGHUP install: $(state_of buyer_ux_conformance)"; fi
-
-# The config already names the file but none is installed. The install's
-# SIGHUP loads the new records, then the check fails; the restored (absent)
-# file cannot bring back the previous state by SIGHUP (records are kept on a
-# load error), so the rollback restarts once.
-buc_reset
-printf 'listen:\n  bind_address: 127.0.0.1\nrouting:\n  buyer_ux_conformance_path: %s\n' "$BUC_DEST" > "$tmp/pearl/coordinator.yaml"
-cp "$tmp/pearl/coordinator.yaml" "$tmp/pearl/coordinator.before"
-systemctl restart macprovider-coordinator
-rm -f "$tmp/svc/restarts"
-touch "$tmp/svc/hup_bumps_pid"
-MACPROVIDER_OPS_OWNER=t run_rc 3 "conformance rollback restarts when the restored file cannot be reloaded" scripts/ops/catalog-activate.sh next --run
-expect_err "a recovery restart brought the coordinator back on the restored files"
-expect_lock_free
-if cmp -s "$tmp/pearl/coordinator.yaml" "$tmp/pearl/coordinator.before" && [ ! -e "$BUC_DEST" ] && [ "$(restarts)" = 1 ] && [ -z "$(cat "$tmp/svc/buc_sha")" ]; then ok; else bad "rollback restart: restarts=$(restarts) buc_sha=$(cat "$tmp/svc/buc_sha")"; fi
-rm -f "$tmp/svc/hup_bumps_pid"
-
-# A runtime that reads the file only at start: status reads Pearl, the install
-# restarts once. Such a runtime never applies owed entries, so while
-# origin/main's file carries one it is blocked on the runtime release instead.
+# A runtime that reads the file only at start: status reads Pearl. Such a
+# runtime never applies owed entries, so while origin/main's file carries one
+# it is blocked on the runtime release instead.
 buc_reset
 touch "$tmp/svc/buc_legacy"
 if [ "$BUC_MASKED" != 0 ]; then
@@ -2106,15 +2076,6 @@ if [ "$(next_field id)" = buyer_ux_conformance ]; then
 else
   bad "start-only conformance is not next: $(next_field id) ($(next_field reason))"
 fi
-MACPROVIDER_OPS_OWNER=t run_rc 0 "conformance install with one restart" scripts/ops/catalog-activate.sh next --run
-expect_lock_free
-if [ "$(buc_key)" = "$BUC_DEST" ] && [ "$(restarts)" = 1 ] && [ "$(hups)" = 0 ]; then ok; else bad "restart install: key=$(buc_key) restarts=$(restarts) hups=$(hups)"; fi
-run_rc 0 "conformance status after the restart install" scripts/ops/catalog-activate.sh status
-if [ "$(state_of buyer_ux_conformance)" = "done" ] && [ "$(fact_of buyer_ux_conformance_pearl_loaded_sha256)" = "$BUC_SHA" ]; then ok; else bad "after restart install: $(state_of buyer_ux_conformance) loaded=$(fact_of buyer_ux_conformance_pearl_loaded_sha256)"; fi
-# A start-only runtime that logged a load error is not done.
-printf 'routing.buyer_ux_conformance_path unreadable; no conformance records applied\n' >> "$tmp/svc/boot.txt"
-run_rc 0 "conformance status after a logged load error" scripts/ops/catalog-activate.sh status
-if [ "$(state_of buyer_ux_conformance)" = pending ]; then ok; else bad "load error not pending: $(state_of buyer_ux_conformance)"; fi
 fi
 
 rm -f "$tmp/svc/buc_legacy" "$tmp/svc/hups" "$tmp/svc/restarts" "$BUC_DEST" "$tmp/pearl/coordinator.before"

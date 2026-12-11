@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fail-closed structural checks for the on-demand autotune-feed restamp
 # (scripts/renew-autotune-static-feed.sh). The scheduled signed workflow was
-# retired in #1938; the script, its Pearl publish/rollback bytes and the
-# runbook it follows stay under test.
+# retired in #1938; the script and its Pearl publish/rollback bytes stay under
+# test. The runbook moved to MalibuAI/malibu-core; only its stub is checked.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -277,16 +277,12 @@ for rc, report in (("10", ""), ("1", ""), ("", ""), ("4", {"covered": [], "uncov
         raise SystemExit(f"coverage report must be 'unknown' for rc={rc!r} report={report!r}")
 if "rsync" in script and ".private.base64" in script.split("rsync", 1)[1][:800]:
     raise SystemExit("renew script must not rsync the private key to Pearl")
-if 'ln -sfn "$(cat .previous-target)"' in runbook:
-    raise SystemExit("runbook must not use unguarded manual rollback")
-if "flock -n 8" not in runbook or "flock -n 9" not in runbook:
-    raise SystemExit("runbook manual rollback must take Pearl deploy locks")
-if "not $expected" not in runbook:
-    raise SystemExit("runbook manual rollback must skip unless current matches the failed renewal")
-if "orig_prev" not in runbook:
-    raise SystemExit("runbook manual rollback must restore the pre-renewal .previous-target")
-if "approval still pending" in runbook or "antfleet-ops approval" in runbook:
-    raise SystemExit("runbook must not describe a human approval gate for a restamp")
+# The renewal runbook moved to MalibuAI/malibu-core with the catalog lane; the
+# stub left here must point there and must not carry a procedure of its own.
+if "github.com/MalibuAI/malibu-core/blob/main/docs/runbooks/autotune-feed-renewal.md" not in runbook:
+    raise SystemExit("renewal runbook stub must point at malibu-core's autotune-feed-renewal.md")
+if "ln -sfn" in runbook or "flock" in runbook or "--deploy" in runbook:
+    raise SystemExit("renewal runbook stub must not carry a restamp or rollback procedure")
 PY
 
 python3 -m py_compile "$helper"
