@@ -1,5 +1,7 @@
 # Native MTP production enablement
 
+> **Catalog lane moved to MalibuAI/malibu-core (2026-12-11).** Cutting, signing, renewing, revocation publishing and activation run from malibu-core's `scripts/catalog-content-release.sh`, `scripts/renew-autotune-static-feed.sh`, `scripts/resign-autotune-static.sh`, `scripts/publish-native-mtp-revocations.sh` and `scripts/ops/catalog-activate.sh`; the copies here refuse to run (`catalog-activate.sh` keeps only the read-only `status` and `next` and the `_gateway-proof` that `cli-release.sh` runs). Start from the [catalog release decision tree](https://github.com/MalibuAI/malibu-core/blob/main/docs/runbooks/catalog-release-decision-tree.md).
+
 This runbook takes one qualified native-MTP tuple from a merged campaign to live
 serving. It covers the one CLI cut, the one Pearl runtime apply, the one catalog
 release, the revocation feed, the coordinator canary, and turning the tuple on

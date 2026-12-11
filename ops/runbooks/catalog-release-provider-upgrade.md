@@ -208,7 +208,10 @@ is a credential-gated production prerequisite, not a repository workaround.
    removed, and a tombstoned ID may never be rehabilitated.
 3. Generate release outputs and the manifest.
 4. Generate canonical bytes, sign them, and run verification. During the
-   current recovery window, explicitly select the authorized v4 signer:
+   current recovery window, explicitly select the authorized v4 signer.
+   Run this in MalibuAI/malibu-core, which owns catalog signing
+   ([its copy of this runbook](https://github.com/MalibuAI/malibu-core/blob/main/ops/runbooks/catalog-release-provider-upgrade.md));
+   `scripts/resign-autotune-static.sh` here refuses to run:
 
    ```bash
    python3 scripts/catalog-release.py generate \

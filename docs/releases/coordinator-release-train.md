@@ -1,5 +1,7 @@
 # Coordinator Release Train — Pearl coordinator / gateway
 
+> **Catalog lane moved to MalibuAI/malibu-core (2026-12-11).** Cutting, signing, renewing, revocation publishing and activation run from malibu-core's `scripts/catalog-content-release.sh`, `scripts/renew-autotune-static-feed.sh`, `scripts/resign-autotune-static.sh`, `scripts/publish-native-mtp-revocations.sh` and `scripts/ops/catalog-activate.sh`; the copies here refuse to run (`catalog-activate.sh` keeps only the read-only `status` and `next` and the `_gateway-proof` that `cli-release.sh` runs). Start from the [catalog release decision tree](https://github.com/MalibuAI/malibu-core/blob/main/docs/runbooks/catalog-release-decision-tree.md).
+
 ## Merged, waiting for the next Pearl runtime
 
 - **Open (epic #2617):** turn payouts on. SPEC-016 §9 first: a funded payout wallet with a tested backup, two independent RPC providers, payout limits and alerts. Done when `payout.enabled` is true and a provider has received a USDC payout confirmed on Base.

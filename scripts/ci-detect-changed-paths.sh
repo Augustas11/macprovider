@@ -320,7 +320,8 @@ check_version_only() {
 # Strict catalog-only PR check: true ONLY when every changed file is a
 # non-deleted addition/modification (status M or A) inside the catalog release
 # surface (catalog/autotune, dist/static, generated Swift/Go catalog bindings,
-# or release/evidence docs) AND at least one catalog/static file changed.
+# release/evidence docs, or the malibu-core source pin a catalog sync PR bumps
+# with the trees) AND at least one catalog/static file changed.
 # Any other path or deletion fails open (catalog_only=false).
 check_catalog_only() {
   local diff_file="$1" status f count=0 saw_catalog=0
@@ -335,6 +336,7 @@ check_catalog_only() {
       phase3-binary/catalog/autotune/*|phase3-binary/dist/static/*)
         saw_catalog=1 ;;
       phase3-binary/Sources/macprovider-cli/AutotuneCatalog.generated.swift|\
+      phase3-binary/catalog/malibu-core-source.txt|\
       docs/releases/*|docs/evidence/*) ;;
       *) return 1 ;;
     esac

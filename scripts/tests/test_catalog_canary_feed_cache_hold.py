@@ -78,13 +78,32 @@ class CanaryFeedCacheHoldTest(unittest.TestCase):
         self.assertIn('CANARY_FEED_HOLD_SECONDS', lease)
         self.assertIn('CANARY_FEED_HOLD_SECONDS', re.search(r'^export AA_LEASE_ROLLBACK_SECONDS=.*$', TEXT, re.M).group(0))
 
-    def test_max_age_must_be_whole_seconds(self):
-        result = subprocess.run(['bash', str(SCRIPT), '--preflight', '--commit', 'HEAD'],
-                                env=dict(os.environ, CATALOG_CANARY_FEED_MAX_AGE_SECONDS='5m'),
-                                capture_output=True, text=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('CATALOG_CANARY_FEED_MAX_AGE_SECONDS must be whole seconds', result.stderr)
-
+    def test_lane_is_frozen_in_favor_of_malibu_core(self):
+        # Catalog releases ship from MalibuAI/malibu-core. Each frozen script
+        # answers --help/-h with the notice and exit 0, and refuses every other
+        # mode (exit 1) before reading any environment or touching a host.
+        notice = 'frozen; catalog releases ship from MalibuAI/malibu-core'
+        scripts = SCRIPT.parent
+        frozen = {
+            'catalog-content-release.sh': ('--preflight', '--deploy', '--host-check', '--recover-pricing-txn'),
+            'renew-autotune-static-feed.sh': ('--deploy', '--live', '--detach', '--recover-pricing-txn'),
+            'resign-autotune-static.sh': ('--previous-release-dir', '--activate-artifact-feed'),
+            'publish-native-mtp-revocations.sh': ('--deploy', '--start', '--revoked'),
+        }
+        for name, modes in frozen.items():
+            script = scripts / name
+            for flag in ('--help', '-h'):
+                result = subprocess.run(['bash', str(script), flag], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, (name, flag, result.stderr))
+                self.assertIn(f'{name}: {notice}', result.stdout, (name, flag))
+            for mode in ('', *modes):
+                args = [mode, 'x'] if mode else []
+                result = subprocess.run(['bash', str(script), *args],
+                                        env=dict(os.environ, CATALOG_CANARY_FEED_MAX_AGE_SECONDS='5m'),
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 1, (name, mode))
+                self.assertIn(f'{name}: {notice}', result.stderr, (name, mode))
+                self.assertEqual(result.stdout, '', (name, mode))
 
 if __name__ == '__main__':
     unittest.main()

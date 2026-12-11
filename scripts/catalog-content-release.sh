@@ -114,6 +114,23 @@
 # they are never printed, written to disk, or put in argv.
 
 set -euo pipefail
+
+# FROZEN (2026-12-11): the signed autotune catalog, the coordinator and its
+# rewards.rate_card now live in MalibuAI/malibu-core, which is the single
+# owner of catalog releases. This repo no longer carries
+# phase4-coordinator/dist/coordinator.yaml, so a release shipped from here
+# could not keep the coordinator's rate rows in step and would fork the
+# release ledger. Cut and ship catalog releases from malibu-core instead.
+case "${1:-}" in
+  --help|-h)
+    printf '%s: frozen; catalog releases ship from MalibuAI/malibu-core\n' "$(basename "$0")"
+    exit 0
+    ;;
+  *)
+    printf '%s: frozen; catalog releases ship from MalibuAI/malibu-core\n' "$(basename "$0")" >&2
+    exit 1
+    ;;
+esac
 export MACPROVIDER_REQUIRED_CB_BASELINE="${MACPROVIDER_REQUIRED_CB_BASELINE:=studio-qwen3.6-a3b-v1}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"

@@ -395,7 +395,7 @@ card. The 2026-11-30 cut shows the full flow, with its inputs archived under
      --market-snapshot <snapshot> --market-policy scripts/openrouter_pricing_policy.json
    ```
 
-5. Sign with `AUTOTUNE_PREVIOUS_RELEASE_DIR=<previous> bash scripts/resign-autotune-static.sh`,
+5. Sign in MalibuAI/malibu-core (the copy here refuses) with `AUTOTUNE_PREVIOUS_RELEASE_DIR=<previous> bash scripts/resign-autotune-static.sh`,
    then replay the peg against the previous release:
 
    ```bash
@@ -407,7 +407,7 @@ card. The 2026-11-30 cut shows the full flow, with its inputs archived under
    `--previous-release-dir` it prints a NOTICE that held rates and weights were
    not checked. This command is also the durable proof after a squash merge,
    when the receipt's `engine_commit` is no longer reachable from `main`.
-6. Activate through `scripts/ops/catalog-activate.sh status`, then `next --run`.
+6. Activate through MalibuAI/malibu-core's `scripts/ops/catalog-activate.sh status`, then `next --run` (see its [catalog release decision tree](https://github.com/MalibuAI/malibu-core/blob/main/docs/runbooks/catalog-release-decision-tree.md)).
 
 ## Offline verification
 
