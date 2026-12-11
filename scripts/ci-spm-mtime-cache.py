@@ -5,13 +5,17 @@
 source file, which forces SwiftPM / swift-driver to recompile all local targets
 even when a restored `.build` cache already has up-to-date object files.
 
-Before saving `.build`, `record` writes a JSON manifest mapping each tracked
-file under `<package_dir>` to `[git_blob_sha, mtime_ns]`. After restoring
-`.build`, `restore` compares each tracked file's current git blob SHA against
-the manifest and restores the recorded `mtime_ns` ONLY when the content is
-byte-for-byte identical (and the working-tree file is clean). Any modified,
-added, or untracked file keeps its fresh checkout mtime so SwiftPM recompiles
-it.
+Before saving `.build`, `record` writes a JSON manifest inside `.build/`
+(`.build/.ci-source-mtimes.json`) alongside the compiled objects, mapping each
+tracked file under `<package_dir>` to `[git_blob_sha, mtime_ns]`. Because the
+manifest lives inside the `.build/` cache archive itself, any restored cache
+(whether an exact key hit or a `restore-keys` fallback) is always paired with
+its own co-saved manifest and can never pair stale objects with a mismatched
+manifest. After restoring `.build`, `restore` compares each tracked file's
+current `git_blob_sha` against that co-saved manifest and restores the recorded
+`mtime_ns` ONLY when the content matches byte-for-byte (and the working-tree
+file is clean). Any modified, added, or untracked file keeps its fresh checkout
+mtime so SwiftPM recompiles it.
 """
 
 from __future__ import annotations
