@@ -91,15 +91,14 @@ struct AppsScreen: View {
         var supportsNetwork: Bool { connectedApp != nil || self == .claudeCode || self == .pi }
 
         /// Agent identifier accepted by `POST /v1/signup/instant` (SPEC-006-R031).
+        /// Config-writing apps reuse `ConnectedApp.instantSignupAgent` so the two screens cannot disagree.
         var instantSignupAgent: String {
+            if let connectedApp { return connectedApp.instantSignupAgent }
             switch self {
             case .claudeCode: return "claude-code"
-            case .codex: return "codex"
-            case .openCode: return "opencode"
-            case .cursor: return "cursor"
             case .pi: return "pi"
             case .hermes: return "hermes"
-            case .crush, .goose: return "other"
+            case .codex, .openCode, .cursor, .crush, .goose: return "other"
             }
         }
     }

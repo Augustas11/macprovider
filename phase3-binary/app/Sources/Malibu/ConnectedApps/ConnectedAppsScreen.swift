@@ -125,6 +125,8 @@ final class ConnectedAppsStore: ObservableObject {
                 if self.keyExists() {
                     self.hasBuyerKey = true
                     self.instantSignupNeedsConsoleSignIn = true
+                    // The views switch to the key-present branch; fill its model picker.
+                    await self.loadModelsForExistingKey()
                     throw ConnectedAppsError.instantSignupExistingKeyPresent
                 }
                 do {
@@ -237,6 +239,22 @@ final class ConnectedAppsStore: ObservableObject {
                 ? Self.noModelsServed
                 : (models.count == 1 ? "1 model available." : "\(models.count) models available.")
             self.status = models.isEmpty ? Self.noModelsServed : "Gateway model list loaded. No inference or client compatibility has been tested."
+        }
+    }
+
+    /// Loads the model list for the key already in Keychain inside a running operation; never throws.
+    private func loadModelsForExistingKey() async {
+        do {
+            let loaded = try await loadGatewayModels(try readKey())
+            models = loaded
+            modelID = loaded.first?.id ?? ""
+            modelsLoadFailed = loaded.isEmpty
+            modelsMessage = loaded.isEmpty
+                ? Self.noModelsServed
+                : (loaded.count == 1 ? "1 model available." : "\(loaded.count) models available.")
+        } catch {
+            modelsLoadFailed = true
+            modelsMessage = (error as? ConnectedAppsError)?.localizedDescription ?? ConnectedAppsError.network.localizedDescription
         }
     }
 

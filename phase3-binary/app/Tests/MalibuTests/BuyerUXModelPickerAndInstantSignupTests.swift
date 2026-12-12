@@ -278,6 +278,55 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
     }
 
     @MainActor
+    func testConnectedAppsStoreInstantSignupKeyRaceLoadsModelsForExistingKey() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-race-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        var existingKey: String?
+        let store = ConnectedAppsStore(
+            home: home,
+            keyExists: { existingKey != nil },
+            loadGatewayModels: { key in
+                XCTAssertEqual(key, "existing-key-saved-mid-flight")
+                return [ConnectedModel(id: "qwen3-coder-30b", contextWindow: 131072, maxOutputTokens: 16384, supportsTools: true)]
+            },
+            instantSignupRequest: { _, _ in
+                // A key lands in Keychain out-of-band while the signup POST is in flight.
+                existingKey = "existing-key-saved-mid-flight"
+                return ConnectedGatewayClient.InstantSignupResult(
+                    apiKey: "new-key-must-not-clobber", keyID: "key_race", freeDailyTokens: 1_000_000, defaultModel: nil)
+            },
+            readKey: {
+                guard let existingKey else { throw ConnectedAppsError.credential }
+                return existingKey
+            },
+            saveKey: { existingKey = $0 }
+        )
+
+        store.instantSignup(email: "buyer@example.com", agent: "codex")
+        await store.waitForOperation()
+
+        XCTAssertEqual(existingKey, "existing-key-saved-mid-flight")
+        XCTAssertTrue(store.hasBuyerKey)
+        XCTAssertTrue(store.instantSignupFailed)
+        XCTAssertEqual(store.models.map(\.id), ["qwen3-coder-30b"])
+        XCTAssertFalse(store.modelsLoadFailed)
+    }
+
+    @MainActor
+    func testInstantSignupAgentMappingIsSharedBetweenScreens() {
+        for choice in AppsScreen.CodingAppChoice.allCases {
+            if let connectedApp = choice.connectedApp {
+                XCTAssertEqual(choice.instantSignupAgent, connectedApp.instantSignupAgent, "\(choice)")
+            }
+        }
+        XCTAssertEqual(AppsScreen.CodingAppChoice.claudeCode.instantSignupAgent, "claude-code")
+        XCTAssertEqual(AppsScreen.CodingAppChoice.pi.instantSignupAgent, "pi")
+        XCTAssertEqual(AppsScreen.CodingAppChoice.hermes.instantSignupAgent, "hermes")
+        XCTAssertEqual(ConnectedApp.goose.instantSignupAgent, "other")
+    }
+
+    @MainActor
     func testConnectedAppsStoreInstantSignupCancellationIsNotReportedAsFailure() async {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-cancel-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: home) }
