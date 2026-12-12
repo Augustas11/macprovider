@@ -837,7 +837,7 @@ struct ConnectedGatewayClient {
             return .instantSignupEmailNotAccepted
         case "email_sign_in_required":
             return .instantSignupSignInRequired
-        case "instant_signup_disabled":
+        case "instant_signup_disabled", "capacity_signup_closed":
             return .instantSignupDisabled
         case "signup_rate_limited":
             return .instantSignupRateLimited

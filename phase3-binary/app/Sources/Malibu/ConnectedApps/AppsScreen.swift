@@ -416,16 +416,22 @@ struct AppsScreen: View {
                     ProgressView().controlSize(.small)
                 }
             }
-            if let message = connectedStore.instantSignupMessage {
-                HStack(spacing: 8) {
-                    Text(message)
+            instantSignupMessageRow
+        }
+    }
+
+    /// Instant Signup outcome: red with a Console link when it needs action, shown in every branch.
+    @ViewBuilder
+    private var instantSignupMessageRow: some View {
+        if let message = connectedStore.instantSignupMessage {
+            HStack(spacing: 8) {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(connectedStore.instantSignupFailed ? Color.red : Color.secondary)
+                    .accessibilityIdentifier("malibu.apps.instant-signup.message")
+                if connectedStore.instantSignupNeedsConsoleSignIn {
+                    Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
                         .font(.caption)
-                        .foregroundStyle(connectedStore.instantSignupFailed ? Color.red : Color.secondary)
-                        .accessibilityIdentifier("malibu.apps.instant-signup.message")
-                    if connectedStore.instantSignupNeedsConsoleSignIn {
-                        Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
-                            .font(.caption)
-                    }
                 }
             }
         }
@@ -439,11 +445,8 @@ struct AppsScreen: View {
                 .fixedSize(horizontal: false, vertical: true)
             if !connectedStore.hasBuyerKey {
                 instantSignupBlock
-            } else if let message = connectedStore.instantSignupMessage {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("malibu.apps.instant-signup.message")
+            } else {
+                instantSignupMessageRow
             }
             HStack(spacing: 14) {
                 Link("Open in Malibu Console", destination: ConnectedAppConfiguration.piConsoleKeysURL)
@@ -510,12 +513,7 @@ struct AppsScreen: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
-            if let message = connectedStore.instantSignupMessage {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("malibu.apps.instant-signup.message")
-            }
+            instantSignupMessageRow
             if let message = connectedStore.modelsMessage {
                 Text(message)
                     .font(.caption)

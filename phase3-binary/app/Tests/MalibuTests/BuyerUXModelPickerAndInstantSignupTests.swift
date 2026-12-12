@@ -100,6 +100,10 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
         if case .instantSignupDisabled = ConnectedGatewayClient.mappedInstantSignupError(statusCode: 503, body: disabledBody) {} else {
             XCTFail("Expected instantSignupDisabled")
         }
+        let capacityBody = Data(#"{"error":{"code":"capacity_signup_closed"}}"#.utf8)
+        if case .instantSignupDisabled = ConnectedGatewayClient.mappedInstantSignupError(statusCode: 503, body: capacityBody) {} else {
+            XCTFail("Expected instantSignupDisabled for capacity_signup_closed")
+        }
         if case .instantSignupRateLimited = ConnectedGatewayClient.mappedInstantSignupError(statusCode: 429, body: nil) {} else {
             XCTFail("Expected instantSignupRateLimited")
         }
