@@ -89,6 +89,18 @@ struct AppsScreen: View {
 
         var supportsThisMac: Bool { localHarness != nil }
         var supportsNetwork: Bool { connectedApp != nil || self == .claudeCode || self == .pi }
+
+        /// Agent identifier accepted by `POST /v1/signup/instant` (SPEC-006-R031).
+        /// Config-writing apps reuse `ConnectedApp.instantSignupAgent` so the two screens cannot disagree.
+        var instantSignupAgent: String {
+            if let connectedApp { return connectedApp.instantSignupAgent }
+            switch self {
+            case .claudeCode: return "claude-code"
+            case .pi: return "pi"
+            case .hermes: return "hermes"
+            case .codex, .openCode, .cursor, .crush, .goose: return "other"
+            }
+        }
     }
 
     @ObservedObject var workspace: TerminalWorkspace
@@ -106,6 +118,7 @@ struct AppsScreen: View {
     @State private var selectedSnippet: LocalAPISnippetKind = .curl
     @State private var copiedTarget: String?
     @State private var buyerKeyDraft = ""
+    @State private var instantSignupEmail = ""
     @State private var showLocalAdvanced = false
     @State private var showNetworkAdvanced = false
     @AppStorage(ManagedPrivacyConsumer.budgetPreference) private var privacyBudgetUSD = "1.00"
@@ -324,8 +337,9 @@ struct AppsScreen: View {
                 .fill(localBearerReady ? Color.green : Color.orange)
                 .frame(width: 8, height: 8)
             if localBearerReady {
-                Text("Local API ready on \(baseURL)/v1 · Model: \(ShellSidebarPresentation.shortModelName(localModelID))")
+                Text("Local API ready on \(baseURL)/v1 · Model: \(ModelDisplayName.format(localModelID))")
                     .font(.callout)
+                    .help(localModelID)
             } else if localKey == nil {
                 Text("Local API key is not enabled yet on this Mac.")
                     .font(.callout)
@@ -378,13 +392,64 @@ struct AppsScreen: View {
     }
 
     @ViewBuilder
+    private var instantSignupBlock: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Instant Signup — get a free API key with your email (no browser required)")
+                .font(.callout.weight(.medium))
+            HStack(spacing: 8) {
+                TextField("you@example.com", text: $instantSignupEmail)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 320)
+                    .onSubmit {
+                        if !instantSignupEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !connectedStore.busy {
+                            connectedStore.instantSignup(email: instantSignupEmail, agent: selectedApp.instantSignupAgent)
+                        }
+                    }
+                    .accessibilityIdentifier("malibu.apps.instant-signup.email")
+                Button("Get free key") {
+                    connectedStore.instantSignup(email: instantSignupEmail, agent: selectedApp.instantSignupAgent)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(instantSignupEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || connectedStore.busy)
+                .accessibilityIdentifier("malibu.apps.instant-signup.submit")
+                if connectedStore.busy {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            instantSignupMessageRow
+        }
+    }
+
+    /// Instant Signup outcome: red with a Console link when it needs action, shown in every branch.
+    @ViewBuilder
+    private var instantSignupMessageRow: some View {
+        if let message = connectedStore.instantSignupMessage {
+            HStack(spacing: 8) {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(connectedStore.instantSignupFailed ? Color.red : Color.secondary)
+                    .accessibilityIdentifier("malibu.apps.instant-signup.message")
+                if connectedStore.instantSignupNeedsConsoleSignIn {
+                    Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
+                        .font(.caption)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private var piNetworkActivationBody: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(ConnectedAppConfiguration.piProviderSummary)
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
+            if !connectedStore.hasBuyerKey {
+                instantSignupBlock
+            } else {
+                instantSignupMessageRow
+            }
             HStack(spacing: 14) {
-                Link("Get API key", destination: ConnectedAppConfiguration.piConsoleKeysURL)
+                Link("Open in Malibu Console", destination: ConnectedAppConfiguration.piConsoleKeysURL)
                 Link("Models", destination: ConnectedAppConfiguration.piModelsURL)
                 Link("Verify TEE", destination: ConnectedAppConfiguration.piVerifyURL)
                 Link("npm package", destination: ConnectedAppConfiguration.piProviderPackageURL)
@@ -397,21 +462,26 @@ struct AppsScreen: View {
     @ViewBuilder
     private var networkActivationBody: some View {
         if !connectedStore.hasBuyerKey {
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Add your Malibu Network buyer key to load models and launch.")
-                    .font(.callout.weight(.medium))
-                HStack(spacing: 8) {
-                    SecureField("Buyer API key", text: $buyerKeyDraft)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(maxWidth: 320)
-                    Button("Save in Keychain") {
-                        connectedStore.saveKey(buyerKeyDraft)
-                        buyerKeyDraft = ""
+            VStack(alignment: .leading, spacing: 10) {
+                instantSignupBlock
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Or paste an existing Malibu Network buyer key")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        SecureField("Buyer API key", text: $buyerKeyDraft)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 320)
+                        Button("Save in Keychain") {
+                            connectedStore.saveKey(buyerKeyDraft)
+                            buyerKeyDraft = ""
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(buyerKeyDraft.isEmpty || connectedStore.busy)
+                        Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
+                            .font(.callout)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(buyerKeyDraft.isEmpty || connectedStore.busy)
-                    Link("Get a buyer key", destination: MalibuConsoleLink.keys.url)
-                        .font(.callout)
                 }
                 Text(ConnectedAppConfiguration.keyExposure)
                     .font(.caption)
@@ -419,13 +489,16 @@ struct AppsScreen: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         } else {
+            let pickerLabels = ModelDisplayName.pickerLabels(for: connectedStore.models)
             HStack(spacing: 10) {
                 Text("Gateway model")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Picker("Gateway model", selection: $connectedStore.modelID) {
                     Text(connectedStore.models.isEmpty ? "Loading models…" : "Choose a gateway model").tag("")
-                    ForEach(connectedStore.models) { Text($0.id).tag($0.id) }
+                    ForEach(connectedStore.models) { model in
+                        Text(pickerLabels[model.id] ?? model.humanReadableName).tag(model.id)
+                    }
                 }
                 .labelsHidden()
                 .frame(maxWidth: 320)
@@ -434,6 +507,13 @@ struct AppsScreen: View {
                     .disabled(connectedStore.busy)
                 if connectedStore.busy { ProgressView().controlSize(.small) }
             }
+            if let selected = connectedStore.selectedModel {
+                Text("Model ID: \(selected.id)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            instantSignupMessageRow
             if let message = connectedStore.modelsMessage {
                 Text(message)
                     .font(.caption)

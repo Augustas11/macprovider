@@ -17,6 +17,9 @@ final class ConnectedAppsStore: ObservableObject {
     @Published private(set) var hasBuyerKey: Bool
     @Published private(set) var modelsMessage: String?
     @Published private(set) var modelsLoadFailed = false
+    @Published private(set) var instantSignupMessage: String?
+    @Published private(set) var instantSignupFailed = false
+    @Published private(set) var instantSignupNeedsConsoleSignIn = false
     private let keyExists: () -> Bool
     private var pending: [(ConnectedConfigPreview, String, Bool)] = []
     private var operation: Task<Void, Never>?
@@ -24,6 +27,7 @@ final class ConnectedAppsStore: ObservableObject {
     private let root: URL
     private let transactions: ConnectedConfigTransaction
     private let loadGatewayModels: (String) async throws -> [ConnectedModel]
+    private let instantSignupRequest: (String, String) async throws -> ConnectedGatewayClient.InstantSignupResult
     private let readKey: () throws -> String
     private let storeKey: (String) throws -> Void
     private let loadOpenCodePlugin: () throws -> Data
@@ -32,6 +36,9 @@ final class ConnectedAppsStore: ObservableObject {
         home: URL = FileManager.default.homeDirectoryForCurrentUser,
         keyExists: @escaping () -> Bool = { ConnectedBuyerKeychain.exists() },
         loadGatewayModels: @escaping (String) async throws -> [ConnectedModel] = { try await ConnectedGatewayClient().models(key: $0) },
+        instantSignupRequest: @escaping (String, String) async throws -> ConnectedGatewayClient.InstantSignupResult = {
+            try await ConnectedGatewayClient().instantSignup(email: $0, agent: $1)
+        },
         readKey: @escaping () throws -> String = { try ConnectedBuyerKeychain.read() },
         saveKey: @escaping (String) throws -> Void = { try ConnectedBuyerKeychain.save($0) },
         loadOpenCodePlugin: @escaping () throws -> Data = { try ConnectedAppConfiguration.openCodePlugin() }
@@ -39,6 +46,7 @@ final class ConnectedAppsStore: ObservableObject {
         self.home = home
         self.keyExists = keyExists
         self.loadGatewayModels = loadGatewayModels
+        self.instantSignupRequest = instantSignupRequest
         self.readKey = readKey
         self.storeKey = saveKey
         self.loadOpenCodePlugin = loadOpenCodePlugin
@@ -64,11 +72,129 @@ final class ConnectedAppsStore: ObservableObject {
             self.models = []
             self.modelID = ""
             self.hasBuyerKey = true
+            self.instantSignupMessage = nil
+            self.instantSignupFailed = false
+            self.instantSignupNeedsConsoleSignIn = false
             self.status = "Buyer key saved in Keychain. Loading gateway models…"
             saved = true
         }
         // SPEC-025-R012: loading follows a saved key.
         if saved { loadModels() }
+    }
+
+    /// Creates a free-tier Malibu account via `POST /v1/signup/instant` (SPEC-006-R031),
+    /// stores the returned key directly in Keychain, and loads gateway models.
+    func instantSignup(email: String, agent: String? = nil) {
+        guard !busy else { return }
+        instantSignupMessage = nil
+        instantSignupFailed = false
+        instantSignupNeedsConsoleSignIn = false
+        // Re-check Keychain before minting so stale store state never clobbers an existing key.
+        if keyExists() {
+            hasBuyerKey = true
+            let message = ConnectedAppsError.instantSignupExistingKeyPresent.localizedDescription
+            instantSignupFailed = true
+            instantSignupMessage = message
+            status = message
+            // The views switch to the key-present branch; load its model list so the picker is not stuck.
+            loadModels()
+            return
+        }
+        let normalizedEmail: String
+        do {
+            normalizedEmail = try ConnectedGatewayClient.normalizedInstantSignupEmail(email)
+        } catch {
+            let message = (error as? ConnectedAppsError)?.localizedDescription ?? ConnectedAppsError.instantSignupInvalidEmail.localizedDescription
+            instantSignupFailed = true
+            instantSignupMessage = message
+            status = message
+            return
+        }
+        let targetAgent = ConnectedGatewayClient.normalizedInstantSignupAgent(agent ?? app.instantSignupAgent)
+        modelsMessage = nil
+        modelsLoadFailed = false
+        var keySaved = false
+        run(onError: { message in
+            guard !keySaved else { return }
+            self.instantSignupFailed = true
+            self.instantSignupMessage = message
+        }) {
+            do {
+                let result = try await self.instantSignupRequest(normalizedEmail, targetAgent)
+                // Re-check Keychain right before writing in case a key was saved concurrently.
+                if self.keyExists() {
+                    self.hasBuyerKey = true
+                    self.instantSignupNeedsConsoleSignIn = true
+                    // The views switch to the key-present branch; fill its model picker.
+                    await self.loadModelsForExistingKey()
+                    throw ConnectedAppsError.instantSignupExistingKeyPresent
+                }
+                do {
+                    try self.storeKey(result.apiKey)
+                } catch {
+                    self.instantSignupNeedsConsoleSignIn = true
+                    throw ConnectedAppsError.instantSignupKeychainSaveFailed
+                }
+                keySaved = true
+                self.hasBuyerKey = true
+                self.models = []
+                self.modelID = ""
+                let quotaNote = Self.formattedFreeQuota(result.freeDailyTokens)
+                self.instantSignupFailed = false
+                self.instantSignupNeedsConsoleSignIn = false
+                self.instantSignupMessage = quotaNote.map { "Free key saved in Keychain (\($0))." } ?? "Free key saved in Keychain."
+                self.status = "Free API key saved in Keychain. Loading gateway models…"
+
+                do {
+                    let loaded = try await self.loadGatewayModels(result.apiKey)
+                    self.models = loaded
+                    if let preferred = result.defaultModel,
+                       let match = loaded.first(where: { $0.id == preferred }) {
+                        self.modelID = match.id
+                    } else {
+                        self.modelID = loaded.first?.id ?? ""
+                    }
+                    self.modelsLoadFailed = loaded.isEmpty
+                    self.modelsMessage = loaded.isEmpty
+                        ? Self.noModelsServed
+                        : (loaded.count == 1 ? "1 model available." : "\(loaded.count) models available.")
+                    self.status = loaded.isEmpty ? Self.noModelsServed : "Free API key saved and gateway models loaded."
+                } catch is CancellationError {
+                    // The key is saved; only the model list is missing. Ask for a reload, not a new signup.
+                    self.modelsLoadFailed = true
+                    self.modelsMessage = "Model loading was cancelled. Reload to try again."
+                    self.status = "Free API key saved in Keychain. Model loading was cancelled."
+                } catch {
+                    let modelError = (error as? ConnectedAppsError)?.localizedDescription ?? ConnectedAppsError.network.localizedDescription
+                    self.modelsLoadFailed = true
+                    self.modelsMessage = modelError
+                    self.status = "Free API key saved in Keychain, but models could not be loaded: \(modelError)"
+                }
+            } catch let error as ConnectedAppsError {
+                self.instantSignupNeedsConsoleSignIn = (
+                    error == .instantSignupSignInRequired
+                        || error == .instantSignupDisabled
+                        || error == .instantSignupKeychainSaveFailed
+                        || error == .instantSignupExistingKeyPresent
+                        || error == .instantSignupRateLimited
+                )
+                throw error
+            } catch is CancellationError {
+                // A cancelled attempt is not a failed signup: leave the form clear.
+                if !keySaved { self.status = "Instant signup cancelled." }
+            }
+        }
+    }
+
+    private static func formattedFreeQuota(_ tokens: Int?) -> String? {
+        guard let tokens, tokens > 0 else { return nil }
+        if tokens >= 1_000_000 && tokens % 1_000_000 == 0 {
+            return "\(tokens / 1_000_000)M free tokens/day"
+        }
+        if tokens >= 1_000 && tokens % 1_000 == 0 {
+            return "\(tokens / 1_000)K free tokens/day"
+        }
+        return "\(tokens) free tokens/day"
     }
 
     func forgetKey() {
@@ -82,6 +208,9 @@ final class ConnectedAppsStore: ObservableObject {
             self.hasBuyerKey = self.keyExists()
             self.modelsMessage = nil
             self.modelsLoadFailed = false
+            self.instantSignupMessage = nil
+            self.instantSignupFailed = false
+            self.instantSignupNeedsConsoleSignIn = false
             self.status = "Buyer key removed. Connected launchers cannot authenticate until a key is saved."
         }
     }
@@ -111,6 +240,22 @@ final class ConnectedAppsStore: ObservableObject {
                 ? Self.noModelsServed
                 : (models.count == 1 ? "1 model available." : "\(models.count) models available.")
             self.status = models.isEmpty ? Self.noModelsServed : "Gateway model list loaded. No inference or client compatibility has been tested."
+        }
+    }
+
+    /// Loads the model list for the key already in Keychain inside a running operation; never throws.
+    private func loadModelsForExistingKey() async {
+        do {
+            let loaded = try await loadGatewayModels(try readKey())
+            models = loaded
+            modelID = loaded.first?.id ?? ""
+            modelsLoadFailed = loaded.isEmpty
+            modelsMessage = loaded.isEmpty
+                ? Self.noModelsServed
+                : (loaded.count == 1 ? "1 model available." : "\(loaded.count) models available.")
+        } catch {
+            modelsLoadFailed = true
+            modelsMessage = (error as? ConnectedAppsError)?.localizedDescription ?? ConnectedAppsError.network.localizedDescription
         }
     }
 
@@ -447,6 +592,7 @@ struct ConnectedAppsScreen: View {
     var showsLocalAPI = true
     @StateObject private var store = ConnectedAppsStore()
     @State private var buyerKey = ""
+    @State private var instantSignupEmail = ""
     @AppStorage(ManagedPrivacyConsumer.budgetPreference) private var privacyBudgetUSD = "1.00"
     @ObservedObject private var privacy = ManagedPrivacyConsumer.shared
 
@@ -459,11 +605,46 @@ struct ConnectedAppsScreen: View {
                 Text(privacy.assuranceSummary).font(.caption).accessibilityIdentifier("connected-apps-privacy-assurance")
                 Text(ConnectedAppConfiguration.privacyScope).font(.caption).foregroundStyle(.secondary)
                 ShellPanel("Buyer credential") {
+                    if !store.hasBuyerKey {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Get a free API key in one click (no browser required)")
+                                .font(.caption.weight(.semibold))
+                            HStack(spacing: 8) {
+                                TextField("you@example.com", text: $instantSignupEmail)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onSubmit {
+                                        if !instantSignupEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !store.busy {
+                                            store.instantSignup(email: instantSignupEmail)
+                                        }
+                                    }
+                                    .accessibilityIdentifier("connected-apps-instant-signup-email")
+                                Button("Get free key") {
+                                    store.instantSignup(email: instantSignupEmail)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(instantSignupEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || store.busy)
+                                .accessibilityIdentifier("connected-apps-instant-signup-button")
+                            }
+                        }
+                        Divider()
+                    }
+                    if let message = store.instantSignupMessage {
+                        HStack(spacing: 8) {
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(store.instantSignupFailed ? Color.red : Color.secondary)
+                                .accessibilityIdentifier("connected-apps-instant-signup-message")
+                            if store.instantSignupNeedsConsoleSignIn {
+                                Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
+                                    .font(.caption)
+                            }
+                        }
+                    }
                     SecureField("Buyer API key", text: $buyerKey)
                     HStack {
                         Button("Save in Keychain") { store.saveKey(buyerKey); buyerKey = "" }.disabled(buyerKey.isEmpty || store.busy)
                         Button("Forget buyer key") { store.forgetKey() }.disabled(store.busy)
-                        Link("Get a buyer key", destination: MalibuConsoleLink.keys.url)
+                        Link("Open in Malibu Console", destination: MalibuConsoleLink.keys.url)
                     }
                     Text("This is your buyer key, separate from provider earnings credentials.").font(.caption)
                     HStack {
@@ -491,10 +672,19 @@ struct ConnectedAppsScreen: View {
                                 .accessibilityIdentifier("connected-apps-models-message")
                         }
                     }
+                    let pickerLabels = ModelDisplayName.pickerLabels(for: store.models)
                     Picker("Gateway model", selection: $store.modelID) {
                         Text("Choose a gateway model").tag("")
-                        ForEach(store.models) { Text($0.id).tag($0.id) }
+                        ForEach(store.models) { model in
+                            Text(pickerLabels[model.id] ?? model.humanReadableName).tag(model.id)
+                        }
                     }.disabled(store.busy)
+                    if let selected = store.selectedModel {
+                        Text("Model ID: \(selected.id)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
                     Link("Official \(store.app.rawValue) setup documentation", destination: store.app.documentation)
                     if store.app == .cursor {
                         Text(ConnectedAppConfiguration.cursorDisclosure)
@@ -503,7 +693,7 @@ struct ConnectedAppsScreen: View {
                             Button("Start private endpoint") { store.startPrivateEndpoint() }.disabled(store.busy || !store.hasBuyerKey)
                             Button("Copy local endpoint token") { store.copyLocalEndpointToken() }.disabled(store.localEndpointToken == nil)
                         }
-                        Text("Model: \(store.modelID.isEmpty ? "Choose above" : store.modelID)")
+                        Text("Model: \(store.selectedModel.map { "\($0.humanReadableName) (\($0.id))" } ?? "Choose above")")
                         Text("Manual setup pending. Cursor API compatibility is unverified.").foregroundStyle(.secondary)
                     } else {
                         Text("API: \(store.app.api.rawValue) · Client compatibility not tested").font(.caption)

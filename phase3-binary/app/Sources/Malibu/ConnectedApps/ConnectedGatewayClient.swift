@@ -716,4 +716,136 @@ struct ConnectedGatewayClient {
         }
         return .http(statusCode)
     }
+
+    // MARK: - Instant Signup (SPEC-006-R031)
+
+    struct InstantSignupResult: Equatable, Sendable {
+        let apiKey: String
+        let keyID: String?
+        let freeDailyTokens: Int?
+        let defaultModel: String?
+    }
+
+    private static let allowedInstantSignupAgents: Set<String> = [
+        "claude-code", "cursor", "codex", "pi", "opencode", "hermes", "other",
+    ]
+
+    static func normalizedInstantSignupEmail(_ raw: String) throws -> String {
+        guard !raw.unicodeScalars.contains(where: { CharacterSet.newlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else {
+            throw ConnectedAppsError.instantSignupInvalidEmail
+        }
+        let email = raw.trimmingCharacters(in: .whitespaces)
+        guard !email.isEmpty, email.utf8.count <= 254,
+              !email.unicodeScalars.contains(where: { CharacterSet.whitespaces.contains($0) }) else {
+            throw ConnectedAppsError.instantSignupInvalidEmail
+        }
+        let parts = email.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, parts[1].contains("."),
+              !parts[1].hasPrefix("."), !parts[1].hasSuffix(".") else {
+            throw ConnectedAppsError.instantSignupInvalidEmail
+        }
+        return email
+    }
+
+    static func normalizedInstantSignupAgent(_ raw: String) -> String {
+        let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return allowedInstantSignupAgents.contains(normalized) ? normalized : "other"
+    }
+
+    /// Calls `POST /v1/signup/instant` (SPEC-006-R031) to create a free-tier account
+    /// and its first API key without a browser step.
+    func instantSignup(email: String, agent: String = "other") async throws -> InstantSignupResult {
+        let normalizedEmail = try Self.normalizedInstantSignupEmail(email)
+        let normalizedAgent = Self.normalizedInstantSignupAgent(agent)
+        let session = makeSession()
+        defer { session.invalidateAndCancel() }
+        let url = baseURL.appendingPathComponent("signup/instant")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "email": normalizedEmail,
+            "agent": normalizedAgent,
+        ])
+        do {
+            let (stream, response) = try await session.bytes(for: request)
+            guard let response = response as? HTTPURLResponse else { throw ConnectedAppsError.invalidResponse }
+            guard (200 ... 299).contains(response.statusCode) else {
+                try Task.checkCancellation()
+                let errData = try? await Self.readBoundedErrorBody(stream)
+                throw Self.mappedInstantSignupError(statusCode: response.statusCode, body: errData)
+            }
+            guard response.expectedContentLength <= Int64(Self.maximumResponseBytes) else { throw ConnectedAppsError.invalidResponse }
+            var data = Data()
+            for try await byte in stream {
+                try Task.checkCancellation()
+                guard data.count < Self.maximumResponseBytes else { throw ConnectedAppsError.invalidResponse }
+                data.append(byte)
+            }
+            return try Self.decodeInstantSignup(data)
+        } catch let error as ConnectedAppsError {
+            throw error
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as URLError where error.code == .cancelled {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            throw ConnectedAppsError.network
+        }
+    }
+
+    static func decodeInstantSignup(_ data: Data) throws -> InstantSignupResult {
+        guard data.count <= maximumResponseBytes else { throw ConnectedAppsError.invalidResponse }
+        do { try MalibuStrictJSON.rejectDuplicateKeys(data) } catch { throw ConnectedAppsError.invalidResponse }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["error"] == nil,
+              let apiKey = root["api_key"] as? String,
+              !apiKey.isEmpty, apiKey.utf8.count <= 4096,
+              !apiKey.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }) else {
+            throw ConnectedAppsError.invalidResponse
+        }
+        let keyID = (root["key_id"] as? String).flatMap { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!t.isEmpty && t.utf8.count <= 128 && !t.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })) ? t : nil
+        }
+        let freeDailyTokens = (root["free_daily_tokens"] as? Int).flatMap { $0 > 0 ? $0 : nil }
+        let defaultModel = (root["default_model"] as? String).flatMap { raw in
+            let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (!t.isEmpty && t.utf8.count <= 512 && !t.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })) ? t : nil
+        }
+        return InstantSignupResult(
+            apiKey: apiKey,
+            keyID: keyID,
+            freeDailyTokens: freeDailyTokens,
+            defaultModel: defaultModel
+        )
+    }
+
+    static func mappedInstantSignupError(statusCode: Int, body: Data?) -> ConnectedAppsError {
+        var code = ""
+        if let body, !body.isEmpty,
+           let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+           let err = root["error"] as? [String: Any] {
+            code = ((err["code"] as? String) ?? (err["type"] as? String) ?? "").lowercased()
+        }
+        switch code {
+        case "invalid_email":
+            return .instantSignupInvalidEmail
+        case "email_not_accepted":
+            return .instantSignupEmailNotAccepted
+        case "email_sign_in_required":
+            return .instantSignupSignInRequired
+        case "instant_signup_disabled", "capacity_signup_closed":
+            return .instantSignupDisabled
+        case "signup_rate_limited":
+            return .instantSignupRateLimited
+        default:
+            if statusCode == 409 { return .instantSignupSignInRequired }
+            if statusCode == 429 { return .instantSignupRateLimited }
+            if statusCode == 503 { return .instantSignupDisabled }
+            return mappedHTTPError(statusCode: statusCode, body: body)
+        }
+    }
 }
