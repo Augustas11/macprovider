@@ -245,6 +245,10 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
         let store = ConnectedAppsStore(
             home: home,
             keyExists: { keyPresentInKeychain },
+            loadGatewayModels: { key in
+                XCTAssertEqual(key, "existing-paid-key-placeholder")
+                return [ConnectedModel(id: "qwen3-coder-30b", contextWindow: 131072, maxOutputTokens: 16384, supportsTools: true)]
+            },
             instantSignupRequest: { _, _ in
                 calledNetwork = true
                 return ConnectedGatewayClient.InstantSignupResult(
@@ -254,6 +258,7 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
                     defaultModel: nil
                 )
             },
+            readKey: { existingKey },
             saveKey: { existingKey = $0 }
         )
         XCTAssertFalse(store.hasBuyerKey)
@@ -267,6 +272,32 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
         XCTAssertTrue(store.hasBuyerKey)
         XCTAssertTrue(store.instantSignupFailed)
         XCTAssertEqual(store.instantSignupMessage, ConnectedAppsError.instantSignupExistingKeyPresent.localizedDescription)
+        // The key-present branch must not leave the picker stuck on "Loading models…".
+        XCTAssertEqual(store.models.map(\.id), ["qwen3-coder-30b"])
+        XCTAssertFalse(store.modelsLoadFailed)
+    }
+
+    @MainActor
+    func testConnectedAppsStoreInstantSignupCancellationIsNotReportedAsFailure() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        var saved = false
+        let store = ConnectedAppsStore(
+            home: home,
+            keyExists: { saved },
+            instantSignupRequest: { _, _ in throw CancellationError() },
+            saveKey: { _ in saved = true }
+        )
+
+        store.instantSignup(email: "buyer@example.com", agent: "codex")
+        await store.waitForOperation()
+
+        XCTAssertFalse(saved)
+        XCTAssertFalse(store.hasBuyerKey)
+        XCTAssertFalse(store.instantSignupFailed)
+        XCTAssertFalse(store.instantSignupNeedsConsoleSignIn)
+        XCTAssertNil(store.instantSignupMessage)
     }
 
     @MainActor

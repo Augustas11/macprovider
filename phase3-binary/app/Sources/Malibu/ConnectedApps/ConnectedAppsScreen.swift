@@ -96,6 +96,8 @@ final class ConnectedAppsStore: ObservableObject {
             instantSignupFailed = true
             instantSignupMessage = message
             status = message
+            // The views switch to the key-present branch; load its model list so the picker is not stuck.
+            loadModels()
             return
         }
         let normalizedEmail: String
@@ -155,6 +157,11 @@ final class ConnectedAppsStore: ObservableObject {
                         ? Self.noModelsServed
                         : (loaded.count == 1 ? "1 model available." : "\(loaded.count) models available.")
                     self.status = loaded.isEmpty ? Self.noModelsServed : "Free API key saved and gateway models loaded."
+                } catch is CancellationError {
+                    // The key is saved; only the model list is missing. Ask for a reload, not a new signup.
+                    self.modelsLoadFailed = true
+                    self.modelsMessage = "Model loading was cancelled. Reload to try again."
+                    self.status = "Free API key saved in Keychain. Model loading was cancelled."
                 } catch {
                     let modelError = (error as? ConnectedAppsError)?.localizedDescription ?? ConnectedAppsError.network.localizedDescription
                     self.modelsLoadFailed = true
@@ -169,6 +176,9 @@ final class ConnectedAppsStore: ObservableObject {
                         || error == .instantSignupExistingKeyPresent
                 )
                 throw error
+            } catch is CancellationError {
+                // A cancelled attempt is not a failed signup: leave the form clear.
+                if !keySaved { self.status = "Instant signup cancelled." }
             }
         }
     }
