@@ -74,8 +74,6 @@ Malibu has exactly two user surfaces. Put each feature on one of them.
      Cursor is configured by hand) and local API harness setup in
      `LocalAPIHarnessCatalog.swift` (Claude Code, Codex, OpenCode, Pi,
      Hermes, Cursor).
-     Browserless first-key bootstrap (`POST /v1/signup/instant`) is part of
-     this 1-click onboarding; key management and budgets stay in the Console.
   3. Local offline MLX chat.
 - **Never rebuild Console buyer screens in SwiftUI.** Deep-link to
   `https://malibu.tech/console/<tab>` instead through `MalibuConsoleLink`

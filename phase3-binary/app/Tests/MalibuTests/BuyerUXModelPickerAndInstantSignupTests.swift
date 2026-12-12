@@ -182,6 +182,25 @@ final class BuyerUXModelPickerAndInstantSignupTests: XCTestCase {
     }
 
     @MainActor
+    func testConnectedAppsStoreInstantSignupRateLimitShowsConsoleLink() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-ratelimit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let store = ConnectedAppsStore(
+            home: home,
+            keyExists: { false },
+            instantSignupRequest: { _, _ in throw ConnectedAppsError.instantSignupRateLimited }
+        )
+
+        store.instantSignup(email: "buyer@example.com", agent: "pi")
+        await store.waitForOperation()
+
+        XCTAssertTrue(store.instantSignupFailed)
+        // The copy points at Malibu Console, so the screens must render its link.
+        XCTAssertTrue(store.instantSignupNeedsConsoleSignIn)
+    }
+
+    @MainActor
     func testConnectedAppsStoreInstantSignupRejectsInvalidEmailBeforeNetwork() async {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent("malibu-instant-invalid-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: home) }

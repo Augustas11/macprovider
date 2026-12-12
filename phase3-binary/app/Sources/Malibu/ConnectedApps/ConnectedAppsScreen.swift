@@ -176,6 +176,7 @@ final class ConnectedAppsStore: ObservableObject {
                         || error == .instantSignupDisabled
                         || error == .instantSignupKeychainSaveFailed
                         || error == .instantSignupExistingKeyPresent
+                        || error == .instantSignupRateLimited
                 )
                 throw error
             } catch is CancellationError {
