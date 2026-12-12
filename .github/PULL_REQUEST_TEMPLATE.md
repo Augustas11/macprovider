@@ -14,6 +14,12 @@
 
 <!-- If this changes catalog, continuous-batching, or native-MTP state, name the scripts/ops/ deploy step. Otherwise write "none". -->
 
+## Post-Merge Live User-Facing Sync Check
+
+<!-- Required for every buyer- or node-operator-facing app or CLI change before declaring done or announcing. -->
+
+- [ ] **Web + Docs + Console sync (`MalibuAI/malibu`):** After merge/release, verify public web (`malibu.tech`, `/host/`), Console deep links (`/console/*`), and docs (`malibu.tech/docs`) match the shipped app/CLI flows, flags, and model names in a live browser (0 console/CSP errors).
+
 ## SPEC governance declaration
 
 <!--

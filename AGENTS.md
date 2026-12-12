@@ -26,6 +26,12 @@ the laws live.
    delete merged worktrees/branches the same day.
 5. **Never publish internal information on GitHub** (keys, IPs, private hosts,
    machine names, home paths, supplier/margin/customer/audit details).
+6. **Live user-facing web, docs, and Console sync.** Every buyer- or
+   node-operator-facing `Malibu.app` or CLI change is not complete until live
+   post-merge/post-release verification confirms that public web
+   (`malibu.tech`, `/host/`), Console (`/console/*` deep links), and docs
+   (`malibu.tech/docs`) in `MalibuAI/malibu` match the shipped app/CLI flows,
+   flags, model names, and UI before declaring done or announcing it.
 
 ## Golden Paths and Core Laws
 
